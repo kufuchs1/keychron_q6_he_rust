@@ -1,0 +1,75 @@
+name: q6-he-firmware
+on:
+  push:
+    branches: [main]
+    tags: ["v*.*.*"]
+  pull_request:
+  workflow_dispatch:
+jobs:
+  firmware:
+    runs-on: fedora-44
+    timeout-minutes: 60
+    container:
+      image: docker.io/library/rust:1
+    steps:
+      # Node first, so the Forgejo JS actions below can run.
+      - name: node for JS actions
+        run: apt-get -qq update && apt-get -qqy install --no-install-recommends nodejs
+      - name: checkout
+        uses: https://code.forgejo.org/actions/checkout@v7
+        with:
+          fetch-depth: 0 # full history + tags, needed for release notes
+      # rust-toolchain.toml drives the toolchain: first cargo call installs
+      # nightly + thumbv7em-none-eabihf + rust-src/llvm-tools/clippy/rustfmt.
+      - name: host tools (linker + objcopy wrapper)
+        run: cargo install --locked flip-link cargo-binutils
+      - name: fmt
+        run: cargo fmt --check
+      - name: build all layout variants
+        run: |
+          for layout in ansi iso jis; do
+            cargo objcopy --release --locked --features "${layout}_layout" \
+              -- -O binary "keychron-q6-he-${layout}.bin"
+          done
+      - name: checksums
+        run: sha256sum keychron-q6-he-*.bin | tee checksums.txt
+      - name: upload artifacts
+        uses: https://code.forgejo.org/forgejo/upload-artifact@v4
+        with:
+          name: q6-he-firmware
+          path: |
+            keychron-q6-he-*.bin
+            checksums.txt
+      - name: stage release files and generate notes
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          mkdir -p dist/release
+          cp keychron-q6-he-*.bin checksums.txt dist/release/
+          prev="$(git describe --tags --abbrev=0 "${GITHUB_REF_NAME}^" 2>/dev/null || true)"
+          {
+            echo "Firmware binaries for the ANSI, ISO and JIS variants of the Keychron Q6 HE."
+            echo
+            if [ -n "${prev}" ]; then
+              echo "## Changes since ${prev}"
+              git log --no-merges --format='- %s (%h)' "${prev}..${GITHUB_REF_NAME}"
+            else
+              echo "## Initial release"
+            fi
+            echo
+            echo "## SHA-256"
+            echo '```'
+            cat checksums.txt
+            echo '```'
+          } > dist/release-notes.md
+      - name: release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: https://code.forgejo.org/actions/forgejo-release@v2
+        with:
+          direction: upload
+          url: ${{ github.server_url }}
+          repo: ${{ github.repository }}
+          tag: ${{ github.ref_name }}
+          sha: ${{ github.sha }}
+          token: ${{ github.token }}
+          release-dir: dist/release
+          release-notes-file: dist/release-notes.md

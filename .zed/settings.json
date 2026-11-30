@@ -1,0 +1,19 @@
+{
+  "lsp": {
+    "rust-analyzer": {
+      "initialization_options": {
+        "cargo": {
+          "features": ["ansi_layout"],
+          "target": "thumbv7em-none-eabihf",
+        },
+        "check": {
+          "extraArgs": ["--release"],
+          "allTargets": false,
+        },
+        "imports": {
+          "preferNoStd": true,
+        },
+      },
+    },
+  },
+}
