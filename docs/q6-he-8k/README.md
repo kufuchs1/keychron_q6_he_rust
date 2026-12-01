@@ -25,7 +25,7 @@ The extracted per-key tables (sensor map, LED map, LED driver registers, LED coo
 | Key sensing | 6 analog rows (ADC1) × 21 columns selected by a 74HC164 | **14 analog lines on 2× ADC16 × 8 positions of a 3-bit analog mux (PA12–PA14)** = 112 sensor slots, 108 used (**confirmed** pins, **inferred** mux topology) |
 | Scan engine | CPU loop + ADC DMA | **Fully hardware-timed**: GPTMR1 → TRGM0 → ADC sequence triggers; HDMA chains write the mux GPIO and collect results (**confirmed** peripherals) |
 | Backlight | 2× SNLED27351 on SPI1 | 2 driver chips on SPI1 (PA27 SCK, PA29 MOSI) with `{chip,R,G,B}` register table → **RGB**, 108 LEDs (**confirmed**) |
-| Calibration storage | FT24C64 I²C EEPROM | No I²C anywhere → almost certainly internal XPI flash (**inferred**) |
+| Calibration storage | FT24C64 I²C EEPROM | Internal flash: QMK-style wear-leveled 16 KB "EEPROM" in the 128 KB at flash offset `0x9D000` (**confirmed**, §4.8) |
 | Rust HAL | embassy-stm32 | [`hpm-hal`](https://github.com/hpmicro/hpm-hal) (Embassy, HPM5300 best supported; ADC16 lacks sequence/DMA support) |
 
 ---
@@ -232,6 +232,108 @@ for which (mux, channel) moves.
 - At 8 kHz the per-frame processing budget for 108 keys is about 125 µs. That is easy at 480 MHz from ILM, but keep
   hot code and data in ILM/DLM (see §7).
 
+### 4.7 Travel function: the "polynomial" (confirmed, verified by emulation)
+
+Raw → travel conversion is ILM `0xB088 key_travel(row, col, raw)`. It has two stages.
+
+**Stage 1: per-key linear normalisation onto a reference curve.** Calibration per key is `{zero, bottom}` (`u16` raw
+ADC at rest and at bottom-out; raw **falls** as the key is pressed). The firmware maps the key's own range onto a fixed
+reference range `[13651, 45160]` using single-precision floats:
+
+```
+v = clamp(raw, bottom, zero)
+y = trunc_f32( (f32)(v - bottom) * 31509.0f / (f32)(zero - bottom) + 13651.0f )    // 31509 = 45160 - 13651
+y = min(y, 45160)
+```
+
+Uncalibrated keys get `zero = 45160`, `bottom = 13651`, which makes stage 1 the identity. So **the polynomial is
+defined directly on the 16-bit raw ADC of a reference switch**: rest ≈ 45160, bottom-out ≈ 13651.
+
+**Stage 2: 5th-order polynomial (IEEE double, coefficients at flash `0x8000_3120…0x8000_3170`).**
+
+```
+P(x) =  3543.8745986388653
+      - 0.3508944499803175     * x
+      + 2.7904088559558367e-05 * x^2
+      - 1.1323419928619666e-09 * x^3
+      + 2.204793294015318e-14  * x^4
+      - 1.704359892821573e-19  * x^5          x = (double) y
+
+t      = (int)(P(x) + 0.5)                    // round
+travel = min(t - OFFSET, MAXV - OFFSET - 75)  // OFFSET = 6, MAXV = 1758 (u16 globals 0x8_027A / 0x8_274A, set at init)
+```
+
+- `P(45160) = 6.25` (also stored as a constant at `0x8000_3148`) → `OFFSET = 6`, so rest reads 0. `P(13651) = 1758.06`
+  → `MAXV = 1758`, and travel saturates at **1677**. The 75-unit margin keeps bottom-out reachable for keys whose
+  calibration is slightly short.
+- **Units (inferred):** full scale is ≈1752 units. With the 3.5 mm-travel Gateron magnetic switches this board ships
+  with, that is **≈2 µm per unit** (1677 ≈ 3.35 mm). It is consistent with the Esc-held bootloader threshold of 1499
+  (≈3.0 mm). Confirm with a feeler gauge if exact mm matter.
+- Shape (y → travel, stock OFFSET/MAXV): 45160 → 0, 40000 → 669, 35000 → 1024, 30000 → 1269, 25000 → 1461,
+  20000 → 1605, 13651 → 1677 (clamped).
+- `tools/model.py` is a bit-exact Python model (f32 stage 1, f64 stage 2). `tools/emu_curve.py` runs the stock
+  function in a Unicorn RISC-V emulator against it: **0 mismatches over 3000 random (zero, bottom, raw) triples.**
+
+Rust (bit-exact with stock; checked against `model.py` on 20 000 random inputs, 0 differences):
+
+```rust
+const C: [f64; 6] = [3543.8745986388653, -0.3508944499803175, 2.7904088559558367e-05,
+                     -1.1323419928619666e-09, 2.204793294015318e-14, -1.704359892821573e-19];
+const REF_ZERO: u16 = 45160; const REF_BOTTOM: u16 = 13651;
+const OFFSET: i32 = 6; const MAXV: i32 = 1758;
+
+fn travel(raw: u16, zero: u16, bottom: u16) -> u16 {
+    let v = raw.min(zero).max(bottom);
+    let y = ((v - bottom) as f32 * 31509.0f32 / (zero - bottom) as f32 + 13651.0f32) as i32;
+    let x = y.min(REF_ZERO as i32) as f64;
+    // same evaluation order as stock: c0 + c1*x + (c2*x)*x + ((c3*x)*x)*x + ...
+    let mut p = C[0] + C[1] * x;
+    for k in 2..6 { let mut t = C[k] * x; for _ in 1..k { t *= x; } p += t; }
+    let t = (p + 0.5) as i32 - OFFSET;
+    t.min(MAXV - OFFSET - 75) as u16
+}
+```
+
+For the hot path, precompute a LUT over `y ∈ [13651, 45160]` (like `lut.rs` does today for the Q6 HE's cubic) instead
+of evaluating a 5th-order double polynomial 108 times per 125 µs. The stock image calls software float routines here;
+the D25 core has an FPU, but a LUT is still cheaper. The Q6 HE's cubic (`lut.rs`) does **not** apply: it is a
+different sensor/ADC domain (12-bit raw).
+
+### 4.8 Where calibration and settings live in flash (confirmed)
+
+The stock firmware uses **QMK's `wear_leveling` EEPROM emulation** over internal flash, through the HPM BootROM XPI-NOR
+API (ROM table `0x2001FF00`, `xpi_nor_driver_if` at `+0x14`; erase at `+0x20`, program at `+0x28`).
+
+| Item | Value |
+|---|---|
+| Flash driver context | DLM `0x8_7FC8`: XPI0 `0xF300_0000`, base `0x8000_0000`, sector 4 KB, NOR cfg option `0xFCF9_0002` |
+| Backing store | **flash `0x8009_D000`–`0x800B_CFFF`** (offset `0x9D000`, 128 KB = `WEAR_LEVELING_BACKING_SIZE 0x20000`) |
+| Logical EEPROM | **16 KB** (`WEAR_LEVELING_LOGICAL_SIZE 0x4000`), cached in AHB SRAM at `0xF040_0000` |
+| Backing layout | `[0x0000, 0x4000)` consolidated EEPROM image · `0x4000` u64 FNV-1a-64 hash of it (offset basis `0xCBF29CE484222325` at `0x8000_3178`) · `0x4008…` write log (QMK log-entry encoding) |
+| Bit encoding | every u64 is stored **inverted** (`~data`), so erased flash (`0xFF`) reads as `0x00` |
+| Factory reset | erases all 32 sectors `0x8009_D000…0x800B_C000` |
+
+The application image ends at about `0x8002_6784`, so everything from there up to `0x8009_CFFF` is free.
+
+Inside the 16 KB logical EEPROM:
+
+| Logical offset | Size | Content |
+|---|---|---|
+| `0x0000…` | | Standard QMK `eeconfig` |
+| `0x0012` | u32 | Keychron HE data version magic **`0x362D_0005`**. If it doesn't match, the HE block is treated as empty and rebuilt with defaults. |
+| `0x0087` | `0x1306` (4870) | **Keychron HE block** (read in full into a heap buffer at boot, ILM `0x175CA`) |
+| `0x0087 + 0x000` | u8 | "calibrated" flag (0 means use defaults) |
+| `0x0087 + 0x002` | `0x210` | **Calibration `[6][22] × {u16 zero, u16 bottom}`** (raw ADC). Copied to the working table at DLM `0x8_7B08`. |
+| `0x0087 + 0x212…` | | Per-profile key settings (actuation / rapid trigger, …): profile stride `0x226`, sub-records of `0x9A`; not decoded further |
+| `0x0087 + 0x12FD…0x1305` | 9 B | Global HE settings (8 bytes + 1 byte, applied at load) |
+
+Load-time sanitising (ILM `0x4E9C`): for every populated key (sensor mask at flash `0x8000_3518`), a `zero ≤ 37999` is
+replaced by `{zero 45000, bottom 10000}`. Afterwards a `zero` of 0 becomes 45160 and a `bottom` of 0 becomes 13651.
+
+**For the Rust port:** either reuse this exact area and format (lets you read Keychron's factory/user calibration
+after flashing), or claim the same 128 KB for your own store. Don't place code above `0x8009_D000` unless you mean to
+wipe it.
+
 ---
 
 ## 5. Backlight
@@ -294,7 +396,7 @@ Portable as-is or nearly: `keyboard.rs`, `keycode.rs`, most of `layout/`, the ca
 4. ~~Encoder A/B order~~ (resolved in §3.2; physical "clockwise = volume up" assumes Keychron's default keymap intent).
 5. Sensor-index decode (`mux = s/14`, `slot = s%14`). Confirm with one key.
 6. Confirm SPI2 / "3810" is unpopulated (firmware says "not fitted").
-7. Where calibration and settings live in flash (offsets), so stock data isn't clobbered or can be reused.
+7. ~~Where calibration and settings live~~ (resolved in §4.7). Remaining: the rest of the 0x1306-byte HE block (per-profile actuation/RT layout).
 8. Resting / bottom-out ADC ranges at 12- and 16-bit resolution.
 
 ---
@@ -311,6 +413,9 @@ python3 docs/q6-he-8k/tools/lin.py out/ilm.bin 0xa00 0x18d70 0 > ilm.s          
 python3 docs/q6-he-8k/tools/lin.py q6_he_8k_ansi_v1.0.1_2506201116.bin 0x8000c400 0x80013400 > flash.s
 python3 docs/q6-he-8k/tools/cp2.py out/ilm.bin 0 0xa00 0x18d70 > ilm_acc.txt     # constant-propagated MMIO accesses
 ```
+
+`emu.py`, `model.py` and `emu_curve.py` (needs `pip install unicorn numpy`) run the stock travel function under
+emulation. They expect `fw/q6he8k.bin`, `fw/ilm.bin` and `fw/ram_*.bin` relative to the working directory.
 
 In `lin.py` output, the immediates
 printed for `jal`/`c.jal`/branches are **PC-relative offsets**, not absolute targets.
