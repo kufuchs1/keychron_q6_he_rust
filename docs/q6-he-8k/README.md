@@ -118,7 +118,7 @@ Pad numbering is HPM IOC: `PAxx` = pad xx, `PBxx` = 32 + xx, `PYxx` = 448 + xx. 
 | LED chip-select, chip 0 / chip 1 | PA24 / PA25 | GPIO pin structs `{func 0, pad, GPIO0, port A, pin}` driven around SPI transfers | inferred (see §5 on the USB conflict) |
 | **LED driver enable (SDB)** | PA28 | GPIO out. Driven high, then a delay of 200 (probably ms), then both LED chips are initialised; driven low when the backlight is shut off | confirmed (see §3.1) |
 | **Knob push** | PA18 | input, pull-up + hysteresis; active low; reported as matrix (row 0, col 13) | confirmed |
-| **Knob encoder A / B** | PA19 / PA20 | input, pull-up + hysteresis | inferred (A/B order unknown) |
+| **Knob encoder A / B** | **A = PA20, B = PA19** | input, pull-up + hysteresis | confirmed (see §3.2) |
 | **Mac/Win (OS) switch** | PY02 | GPIO input, pull-up (IOC ALT 0 + PIOC ALT 3, overriding the SDK's `USB0_PWR` mux), 100 ms debounce. High → default layer 0 (Mac), low → default layer 2 (Win) | confirmed (see §3.1) |
 | **3-position selector switch** | PA08, PA09 | inputs, pull-up, 300 ms debounce; 2-bit value `(PA08<<1 \| PA09)`: 0 is invalid, 1/2/3 select slot 0/1/2 | pins and slot select confirmed; most likely a **USB polling-rate** selector (see §3.1) |
 | USB0 ID / OC / PWR (SDK default) | PY00 / PY01 / PY02 | ALT 25 + PIOC ALT 3 (`init_usb0_pins`) | confirmed |
@@ -152,6 +152,28 @@ appear to be always powered, unlike the Q6 HE's PC13 rail switch.
   8000 / 4000 / 2000 / 1000 / 500 / 250 / 125 Hz for n = 0…6. So this is most likely a **polling-rate switch** with three
   presets that the host app can reprogram (it also sends a Raw HID report on change). Built-in defaults in the image
   are `[3, 2, 2]`, probably overwritten from saved settings at boot. The physical labelling on the case is unconfirmed.
+
+### 3.2 Knob encoder decoding (confirmed)
+
+The stock decoder (flash `0x8000_5CFE`) is QMK's `encoder_quadrature`, unchanged:
+
+```
+new   = PA20 | (PA19 << 1)                  // raw levels, 1 = high
+state = (state << 2) | new
+pulses += LUT[state & 0xF]                  // LUT at 0x8000_3E30 = QMK's
+                                            // {0,-1,1,0, 1,0,0,-1, -1,0,0,1, 0,1,-1,0}
+pulses >= +4  -> event row 0xFD -> encoder-map slot 0 -> KC_VOLD
+pulses <= -4  -> event row 0xFC -> encoder-map slot 1 -> KC_VOLU
+```
+
+So **A (bit 0) = PA20, B (bit 1) = PA19**. The slot mapping comes from the keycode lookup at ILM `0x1467C`: row `0xFD`
+reads slot 0 and row `0xFC` reads slot 1 of the runtime encoder map (`gp+0x4FC`). That map is copied from the default
+table at `0x8000_3E20`: `{VOLD, VOLU}` on layers 0/2, `{0x7828, 0x7827}` on layers 1/3.
+
+For this repo: `src/matrix/knob.rs` packs state as `a_low | b_low << 1` and indexes `prev | next << 2`. Inverting both
+lines doesn't change direction, but swapping the index order negates it. A simulation of both decoders confirms that
+**`Encoder::new(pin_a = PA20, pin_b = PA19)` reproduces the stock behaviour exactly**: the rotation that makes stock
+send Volume Up makes `knob.rs` emit `Direction::Clockwise`, which is bound to `VolumeUp`.
 
 ---
 
@@ -269,7 +291,7 @@ Portable as-is or nearly: `keyboard.rs`, `keycode.rs`, most of `layout/`, the ca
 1. Chip package / exact part (HPM5361 vs. a sibling) and whether USB uses PA24/PA25 or dedicated pins.
 2. Physical location of the JTAG pads (PA04–PA07) and BOOT straps, and whether JTAG is fused off. Test the Esc → ROM ISP entry once on stock firmware.
 3. What the 3-position switch on PA08/PA09 is labelled on the case (polling rate is the inferred meaning).
-4. Encoder A/B order on PA19/PA20.
+4. ~~Encoder A/B order~~ (resolved in §3.2; physical "clockwise = volume up" assumes Keychron's default keymap intent).
 5. Sensor-index decode (`mux = s/14`, `slot = s%14`). Confirm with one key.
 6. Confirm SPI2 / "3810" is unpopulated (firmware says "not fitted").
 7. Where calibration and settings live in flash (offsets), so stock data isn't clobbered or can be reused.
