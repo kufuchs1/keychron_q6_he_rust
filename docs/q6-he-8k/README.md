@@ -57,9 +57,51 @@ marking on the board: QFN48/LQFP64 parts share USB with PA24/PA25, which matters
 The init-table handlers are `0x8002_6720` (zero), `0x8002_6734` (copy), `0x8002_66C0` (LZ pack) and `0x8002_6750`
 (zero-run pack). `tools/unpack.py` re-implements all four and dumps the RAM images.
 
-The image is a complete boot image with its own boot header, so the HPM BootROM boots it directly. **Unknown:** how
-Keychron's updater writes it, and where the BOOT-mode strap pins or JTAG pads are. Find a recovery path (ROM USB/UART
-ISP via BOOT pins, or JTAG for probe-rs) **before** flashing your own firmware.
+The image is a complete boot image with its own boot header, so the HPM BootROM boots it directly. See §2.1 for
+the recovery paths.
+
+### 2.1 Recovery: bootloader entry and JTAG
+
+**Hold Esc while plugging in → HPM ROM ISP (confirmed in code).** During init (ILM `0x161F0`), the stock firmware
+reads the raw hall value of matrix (row 0, col 0), which is Esc on ANSI. It converts the value to travel with the
+per-key calibration (function `0xB088`). If travel exceeds 1499 (≈1.5 mm in the firmware's 0.001 mm units), it waits
+20 ms and checks again. If the key is still pressed it calls the BootROM API:
+
+```
+ROM_API_TABLE_ROOT (0x2001FF00)->run_bootloader(&arg)   // arg = 0xEB030000
+                                                         // tag 0xEB, src 3 = ISP, peripheral 0 = auto (USB-HID or UART)
+```
+
+The keyboard then re-enumerates as HPMicro's ROM ISP device, which HPMicro's Manufacturing Tool can flash.
+Caveats:
+
+- The check lives in Keychron's firmware, not the ROM. It only works while stock (or your own) firmware boots far
+  enough to run it. **Keep the same escape hatch in your Rust firmware:** call `run_bootloader(0xEB03_0000)` when Esc is
+  held at power-up (`hpm-hal`/`hpm-metapac` give you the ROM API address; the call never returns).
+- It depends on a valid per-key calibration for Esc. If that data is garbage, the travel conversion may never cross
+  the threshold.
+- The `--update` shell command on the debug UART (PA00/PA01) likely triggers the same path ("Failed to request update"
+  string). Not traced.
+
+**Hardware fallback if the firmware is bricked: the BOOT-mode straps.** They are chip pins (HPM5300 EVK: a DIP switch
+with "Flash / Serial boot / ISP"). They do not appear in the application firmware at all, so they have to be found on
+the PCB (look for pull resistors or test pads on the BOOT pins per the HPM5361 datasheet pinout for your package).
+
+**JTAG (pin numbers confirmed from chip data; pads must be found on the PCB):**
+
+| Signal | Pad | Stock firmware use |
+|---|---|---|
+| TDO | PA04 | untouched |
+| TDI | PA05 | untouched |
+| TCK | PA06 | untouched |
+| TMS | PA07 | untouched |
+| TRST (optional) | PA08 | **repurposed** as the Mac/Win switch input (GPIO, pull-up) |
+
+The firmware never reconfigures PA04–PA07, so JTAG stays available while it runs. PA08 being a switch input doesn't
+matter, since probe-rs/OpenOCD work without TRST. Plus GND, 3V3 and the chip reset pin. Two things the image **can't**
+tell: whether Keychron blew the OTP `JTAG_DISABLE` / `DEBUG_DISABLE` fuses at the factory (the firmware never programs
+OTP itself; it only uses the ROM's XPI NOR API, presumably for settings), and where the pads sit physically.
+Continuity-test from the HPM5361's PA04–PA07 pins to any unpopulated header or test pads.
 
 ---
 
@@ -179,7 +221,7 @@ Rough effort, assuming the board and a JTAG probe are at hand: **2–4 focused w
 | # | Work item | This repo today | Notes |
 |---|---|---|---|
 | 1 | Toolchain + runtime | `thumbv7em-none-eabihf`, cortex-m-rt, `memory-x` | `riscv32imafc-unknown-none-elf`, `hpm-riscv-rt`, `hpm-hal` (`hpm5361` feature), `andes-riscv`. Linker script must put `.text`/hot data in ILM/DLM; boot header and XPI config via `hpm-hal`'s examples. Align Embassy versions with what `hpm-hal` pins (this repo tracks Embassy git HEAD). |
-| 2 | Flash / recover | `cargo dfu` with the STM32 ROM DFU | probe-rs supports HPM5300 flashing over JTAG. Find the BOOT straps / JTAG pads first. |
+| 2 | Flash / recover | `cargo dfu` with the STM32 ROM DFU | Hold Esc at plug-in → ROM ISP (see §2.1); JTAG on PA04–PA07 with probe-rs. Reimplement the Esc → `run_bootloader` hatch early. |
 | 3 | Clocks / time driver | `board::stm32_config` | `hpm-hal` sysctl/PLL init; MCHTMR time driver. |
 | 4 | **ADC scan engine** | `matrix/analog_matrix/{scan,analog_matrix}.rs`, `board::Q6RowPins`, 74HC164 driver | Biggest job. `hpm-hal` ADC16 has only blocking one-shot/period modes. Write sequence mode + DMA + GPTMR/TRGM triggering against `hpm-metapac` registers. Replace `Hc164Cols` with a 3-bit mux driver (PA12–14), either DMA-driven like stock or CPU-driven per step. Replace `COL`/`ROW` sensor mapping with the (mux, slot) table. |
 | 5 | Calibration constants | `types.rs`, `lut.rs` | 12 → 16 bit, re-measure. |
@@ -198,7 +240,7 @@ Portable as-is or nearly: `keyboard.rs`, `keycode.rs`, most of `layout/`, the ca
 ## 8. Open questions (check on hardware)
 
 1. Chip package / exact part (HPM5361 vs. a sibling) and whether USB uses PA24/PA25 or dedicated pins.
-2. BOOT strap pins and JTAG pads (recovery path).
+2. Physical location of the JTAG pads (PA04–PA07) and BOOT straps, and whether JTAG is fused off. Test the Esc → ROM ISP entry once on stock firmware.
 3. Role of **PA28** and **PY02**. Is either the hall-sensor rail enable or the LED SDB?
 4. Encoder A/B order on PA19/PA20.
 5. Sensor-index decode (`mux = s/14`, `slot = s%14`). Confirm with one key.
