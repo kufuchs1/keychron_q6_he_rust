@@ -95,7 +95,7 @@ the PCB (look for pull resistors or test pads on the BOOT pins per the HPM5361 d
 | TDI | PA05 | untouched |
 | TCK | PA06 | untouched |
 | TMS | PA07 | untouched |
-| TRST (optional) | PA08 | **repurposed** as the Mac/Win switch input (GPIO, pull-up) |
+| TRST (optional) | PA08 | **repurposed** as one input of the 3-position selector switch (GPIO, pull-up) |
 
 The firmware never reconfigures PA04–PA07, so JTAG stays available while it runs. PA08 being a switch input doesn't
 matter, since probe-rs/OpenOCD work without TRST. Plus GND, 3V3 and the chip reset pin. Two things the image **can't**
@@ -116,15 +116,42 @@ Pad numbering is HPM IOC: `PAxx` = pad xx, `PBxx` = 32 + xx, `PYxx` = 448 + xx. 
 | LED SPI1 SCK | PA27 | ALT 5 (`SPI1_SCLK`) | confirmed |
 | LED SPI1 MOSI | PA29 | ALT 5 (`SPI1_MOSI`) | confirmed |
 | LED chip-select, chip 0 / chip 1 | PA24 / PA25 | GPIO pin structs `{func 0, pad, GPIO0, port A, pin}` driven around SPI transfers | inferred (see §5 on the USB conflict) |
-| GPIO of unknown role | PA28 | same pin-struct format as the CS pins | unknown (LED SDB / sensor power?) |
+| **LED driver enable (SDB)** | PA28 | GPIO out. Driven high, then a delay of 200 (probably ms), then both LED chips are initialised; driven low when the backlight is shut off | confirmed (see §3.1) |
 | **Knob push** | PA18 | input, pull-up + hysteresis; active low; reported as matrix (row 0, col 13) | confirmed |
 | **Knob encoder A / B** | PA19 / PA20 | input, pull-up + hysteresis | inferred (A/B order unknown) |
-| **Mac/Win (OS) switch** | PA08, PA09 | input, pull-up; read as 2-bit value `(PA08<<1 \| PA09) − 1` → table `[1, 3, 2, 0]` | confirmed pins, semantics inferred |
-| Unknown input | PY02 | after USB init it is re-muxed to GPIO input with pull-up (IOC ALT 0 + PIOC) and polled with debounce | unknown |
+| **Mac/Win (OS) switch** | PY02 | GPIO input, pull-up (IOC ALT 0 + PIOC ALT 3, overriding the SDK's `USB0_PWR` mux), 100 ms debounce. High → default layer 0 (Mac), low → default layer 2 (Win) | confirmed (see §3.1) |
+| **3-position selector switch** | PA08, PA09 | inputs, pull-up, 300 ms debounce; 2-bit value `(PA08<<1 \| PA09)`: 0 is invalid, 1/2/3 select slot 0/1/2 | pins and slot select confirmed; most likely a **USB polling-rate** selector (see §3.1) |
 | USB0 ID / OC / PWR (SDK default) | PY00 / PY01 / PY02 | ALT 25 + PIOC ALT 3 (`init_usb0_pins`) | confirmed |
 | Debug UART0 TX / RX | PA00 / PA01 | ALT 2; the stock FW runs a CherryUSB "cherry shell" (login prompt) | confirmed |
 
-Things **not** found: no I²C pins, no 74HC164 shift register, and no dedicated sensor-rail power pin unless PA28 is one.
+Things **not** found: no I²C pins, no 74HC164 shift register, and no hall-sensor power-rail enable pin. The sensors
+appear to be always powered, unlike the Q6 HE's PC13 rail switch.
+
+### 3.1 How PA28, PY02 and PA08/PA09 were identified
+
+- **PA28 = backlight driver enable.** Its pin descriptor lives at DLM `0x8_0240` (`{func 0, pad 28, GPIO0, port A,
+  pin 28}`). Three functions use it:
+  1. Backlight init (ILM `0xC79A`) makes it an output and sets it **high**, waits 200, then calls the per-chip init
+     (`0x539A`) for chip 0 and chip 1. That function toggles the PA24/PA25 chip-selects and streams SPI.
+  2. "Backlight on" (`0x173C4`) sets it high and waits 200.
+  3. "Backlight off" (`0x17802`) sets it **low**.
+
+  That is exactly the SNLED27351 `SDB` (shutdown, active low) handling. A second descriptor right after it
+  (`0x8_0254`) has pin `0xFF` = "not fitted" and is skipped at init. It is probably the enable for the optional SPI2
+  "3810" LED path, which would make that path a feature of another board variant (inferred).
+- **PY02 = Mac/Windows switch.** After USB init, PY02 is re-muxed from `USB0_PWR` to a GPIO input with pull-up
+  (`0x17C28`). A 100 ms debounce object (`0x8_02AC`, read function `0x18B9E` = `GPIO0.DI[Y] bit 2`) feeds `0x176CE`.
+  That function writes `1` (PY02 high) or `4` (PY02 low) into the global at `gp+0x5EC`. That global is
+  manipulated with QMK-style set/or/and/xor helpers (`0x18B30…`) and read by the keymap lookups, i.e. it is the
+  **default-layer bitmask**: bit 0 = layer 0 (Mac), bit 2 = layer 2 (Windows), Keychron's usual layout. On every change
+  it also sends a Raw HID notification `[0xAB, 0x02, 0x01, state, …, checksum]` to the host (Keychron Launcher).
+- **PA08/PA09 = 3-position selector.** The 2-bit value from `0x180D0` is debounced (300 ms, objects `0x8_027C` /
+  `0x8_028C`) and handled at `0xDFF6`, which picks slot 0/1/2 and loads a per-slot setting (0–6) from `gp+0x750[slot]`.
+  That setting `n` goes into `gp+0x571`, and `(1 << n) − 1` into `gp+0x6B6`. `gp+0x6B6` is the divider of a per-call
+  counter at `0x177CC` that only lets every `2^n`-th tick through. With USB High Speed micro-frames at 8 kHz that gives
+  8000 / 4000 / 2000 / 1000 / 500 / 250 / 125 Hz for n = 0…6. So this is most likely a **polling-rate switch** with three
+  presets that the host app can reprogram (it also sends a Raw HID report on change). Built-in defaults in the image
+  are `[3, 2, 2]`, probably overwritten from saved settings at boot. The physical labelling on the case is unconfirmed.
 
 ---
 
@@ -194,7 +221,7 @@ for which (mux, channel) moves.
   current-sink indexing used by QMK, so this repo's `snled27351-driver` should carry over. Full table in `tables.md`.
 - **Unknowns**
   - Strings mention a second path: `send_3810_buff` on **SPI2** (`0xF007_8000`, DMA ch 1). No SPI2 pin setup was
-    found, so it may be dead code or shared with another product. Probe SPI2-capable pads (PA20–PA23, PB10–PB13,
+    found, and the matching enable-pin descriptor is marked "not fitted" (§3.1), so it is very likely unused on this board. Probe SPI2-capable pads (PA20–PA23, PB10–PB13,
     PY04–PY07) to rule it out. PB10–PB13 are already ADC inputs.
   - **PA24/PA25 conflict:** the SDK's USB init sets PA24/PA25 to analog (USB D+/D− on QFN48/LQFP64 packages), yet they
     are also used as GPIO CS. That only works if the chip is a package with dedicated USB pins, or if the CS
@@ -228,7 +255,7 @@ Rough effort, assuming the board and a JTAG probe are at hand: **2–4 focused w
 | 6 | Storage | `eeprom.rs` (FT24C64), `calib_store.rs`, STM32 CRC | XPI NOR via `hpm-hal`'s embedded-storage driver (4 KB sectors, mind wear), software CRC32. |
 | 7 | USB | `usb.rs` (embassy-usb, mostly portable), `usb_state.rs` (STM32 OTG_FS + EXTI + STOP mode) | Swap the driver type; set HS endpoint `bInterval = 1`; make the keyboard task actually produce a report per 125 µs micro-frame. Rewrite suspend/resume/low-power for HPM. |
 | 8 | Backlight | `backlight/{render,task}.rs` (embassy-stm32 SPI + GPIO) | `hpm-hal` async SPI + GPIO CS; LED table from `tables.md`; RGB now. |
-| 9 | Knob / switches | `knob.rs`, `encoder_switch.rs`, `layer_toggle.rs` (EXTI) | `hpm-hal` async GPIO inputs on PA18–PA20, PA08–PA09. |
+| 9 | Knob / switches | `knob.rs`, `encoder_switch.rs`, `layer_toggle.rs` (EXTI) | `hpm-hal` async GPIO inputs on PA18–PA20 (knob), PY02 (Mac/Win; needs PIOC mux too), PA08–PA09 (3-position selector). |
 | 10 | Layout tables | `layout/*` | Re-index row 5; add LED map. |
 | 11 | Lints | clippy `restriction`/`pedantic` deny | Expect friction with a less mature HAL. |
 
@@ -241,10 +268,10 @@ Portable as-is or nearly: `keyboard.rs`, `keycode.rs`, most of `layout/`, the ca
 
 1. Chip package / exact part (HPM5361 vs. a sibling) and whether USB uses PA24/PA25 or dedicated pins.
 2. Physical location of the JTAG pads (PA04–PA07) and BOOT straps, and whether JTAG is fused off. Test the Esc → ROM ISP entry once on stock firmware.
-3. Role of **PA28** and **PY02**. Is either the hall-sensor rail enable or the LED SDB?
+3. What the 3-position switch on PA08/PA09 is labelled on the case (polling rate is the inferred meaning).
 4. Encoder A/B order on PA19/PA20.
 5. Sensor-index decode (`mux = s/14`, `slot = s%14`). Confirm with one key.
-6. Whether SPI2 / "3810" is populated.
+6. Confirm SPI2 / "3810" is unpopulated (firmware says "not fitted").
 7. Where calibration and settings live in flash (offsets), so stock data isn't clobbered or can be reused.
 8. Resting / bottom-out ADC ranges at 12- and 16-bit resolution.
 
