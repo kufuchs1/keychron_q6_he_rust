@@ -103,9 +103,12 @@ into a host binary (outside the repo, so the MCU cargo config doesn't apply) and
 | | max \|diff\| | mean | exact |
 |---|---|---|---|
 | before (`709b83c`) | **95** (1.6 mm) | 10.0 | 22.9 % |
-| after (this fix) | **1** (0.017 mm) | 0.14 | 86.2 % |
+| after the shift fix (`e83c13e`) | **1** (0.017 mm) | 0.14 | 86.2 % |
+| + LUT spacing 64 → 32 | **1** | 0.04 | 95.8 % |
 
-The remaining ±1 comes from the sparse LUT's linear interpolation against stock's exact f32 polynomial.
+The remaining ±1 cases all have an exact travel value within ~0.1 of a rounding boundary. There, any approximation
+(LUT interpolation, Q16.16 scale) can round the other way. Only re-running stock's exact f32 arithmetic would remove
+them.
 
 ```bash
 pip install unicorn
