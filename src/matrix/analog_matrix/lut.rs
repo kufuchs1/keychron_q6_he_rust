@@ -24,11 +24,13 @@
 //! polynomial; the table plus linear interpolation between samples is all
 //! the hot path sees.
 //!
-//! Once the firmware has cached `lut_zero` at calibration time (see
-//! `KeyEntry::apply_zero`), the hot scan path computes travel as a u16
-//! subtraction (`lookup(raw) - lut_zero`) followed by a u32
-//! multiply-shift. The LUT's additive bias cancels in the subtraction, so
-//! it never has to be undone at runtime.
+//! Like the stock firmware, the hot scan path first shifts each reading so
+//! the key's resting point lands on the reference resting point
+//! (`raw + REF_ZERO_TRAVEL - zero`, see `types::shift_to_reference`), then
+//! computes travel as a u16 subtraction (`lookup(shifted) -
+//! lookup(REF_ZERO_TRAVEL)`) followed by a u32 multiply-shift. The LUT's
+//! additive bias cancels in the subtraction, so it never has to be undone at
+//! runtime.
 //!
 //! Sizing: a 37-entry u16 table fits in 74 bytes of `.rodata`. The
 //! worst-case reconstruction error against the underlying cubic polynomial

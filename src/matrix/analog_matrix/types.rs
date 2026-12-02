@@ -169,6 +169,10 @@ pub const INV_SCALE_FRAC_BITS: u32 = 16;
 /// The value of `1.0` in the Q16.16 format used by `inv_scale`.
 pub const INV_SCALE_ONE: u32 = 1_u32.checked_shl(INV_SCALE_FRAC_BITS).expect("INV_SCALE_FRAC_BITS < u32::BITS");
 
+/// `0.5` in the Q16.16 format used by `inv_scale`; added before the final
+/// right-shift so travel rounds to nearest.
+const INV_SCALE_HALF: u32 = INV_SCALE_ONE.checked_shr(1).unwrap_or(0);
+
 /// Minimum ADC delta (zero - full) required to treat a full-travel reading as
 /// usable. Guards only against completely flat or absent sensor readings;
 /// intentionally small so any genuine press is accepted.
@@ -177,6 +181,11 @@ pub const MIN_USEFUL_FULL_RANGE: u16 = 100;
 /// Reference zero-travel ADC value used for calibration and used-sensor
 /// validation.
 pub const REF_ZERO_TRAVEL: u16 = 3121;
+
+/// LUT value at [`REF_ZERO_TRAVEL`]: the zero-travel origin every key's
+/// travel is measured from once its reading is shifted onto the reference
+/// curve (see [`shift_to_reference`]).
+const LUT_REF_ZERO: u16 = lut::lookup(REF_ZERO_TRAVEL);
 
 /// Fine travel quanta per 0.05 mm configuration unit.
 ///
@@ -223,7 +232,6 @@ const _: () = {
             ac_zero_cand: 0,
             extremum: 0,
             inv_scale: 0,
-            lut_zero: 0,
             pressed: false,
             travel: 0,
             ..
@@ -238,6 +246,35 @@ const _: () = {
             i = i.saturating_add(1);
         }
     }
+
+    /// Agreement with the stock firmware: `(zero, full, raw, stock travel)`
+    /// cases produced by running Keychron's stock Q6 HE v1.2.1 travel code
+    /// (0x08008C4C / 0x08009CC0) under emulation, across the whole plausible
+    /// resting window and at 15/50/85 % of the stroke. The LUT reconstruction may differ from the stock f32
+    /// polynomial by at most one fine unit (1/60 mm).
+    const STOCK_TRAVEL: [(u16, u16, u16, u8); 21] = [
+        (2650, 1750, 2515, 69),
+        (2650, 1750, 2200, 171),
+        (2650, 1750, 1885, 223),
+        (2800, 2000, 2680, 66),
+        (2800, 2000, 2400, 168),
+        (2800, 2000, 2120, 223),
+        (2950, 1950, 2800, 72),
+        (2950, 1950, 2450, 172),
+        (2950, 1950, 2100, 222),
+        (3121, 2221, 2986, 69),
+        (3121, 2221, 2671, 171),
+        (3121, 2221, 2356, 223),
+        (3300, 2400, 3165, 69),
+        (3300, 2400, 2850, 171),
+        (3300, 2400, 2535, 223),
+        (3450, 2350, 3285, 73),
+        (3450, 2350, 2900, 171),
+        (3450, 2350, 2515, 219),
+        (3600, 2700, 3465, 69),
+        (3600, 2700, 3150, 171),
+        (3600, 2700, 2835, 223),
+    ];
 
     // --- Calibration derivation -------------------------------------------
     // Boot flow: entry_full keeps its DEFAULT_FULL_RANGE-derived default and
@@ -532,6 +569,19 @@ const _: () = {
         !zero_plausible(REF_ZERO_TRAVEL.saturating_add(CALIB_ZERO_TOLERANCE).saturating_add(1)),
         "readings outside the tolerance band must be implausible"
     );
+
+    // Agreement with the stock firmware; see `STOCK_TRAVEL`.
+    let mut case = 0_usize;
+    while case < STOCK_TRAVEL.len() {
+        if let Some(&(zero, full, raw, stock)) = STOCK_TRAVEL.get(case) {
+            let mut stock_key = fresh_entry();
+            stock_key.entry_full = full;
+            stock_key.apply_zero(zero);
+            let travel = if let Some(travel) = stock_key.travel_from(raw) { travel } else { u8::MAX };
+            assert!(travel.abs_diff(stock) <= 1, "travel must match the stock firmware within one fine unit");
+        }
+        case = case.saturating_add(1);
+    }
 };
 
 /// Phase the auto-calibrator is currently in for a single key.
@@ -782,8 +832,6 @@ pub struct KeyEntry {
     /// Raw ADC from the previous scan cycle (noise gate filter).
     /// `u16::MAX` on first boot so the first real reading always passes.
     pub last_raw:      u16 = u16::MAX,
-    /// LUT value at zero travel, precomputed for fast travel arithmetic.
-    pub lut_zero:      u16,
     /// Whether the key is currently considered pressed.
     pub pressed:       bool,
     /// Quantised travel value from the previous scan cycle, in fine travel
@@ -795,7 +843,7 @@ impl KeyEntry {
     /// Recompute the hot-path calibration fields from `zero` and `full` ADC
     /// readings.
     ///
-    /// Updates `inv_scale`, `lut_zero`, `calib_zero` and `calib_full` in
+    /// Updates `inv_scale`, `calib_zero` and `calib_full` in
     /// place. Uses ceiling division on the inverse scale so the scaled travel
     /// at exactly the full-travel LUT delta reaches [`FULL_TRAVEL_FINE`] after
     /// the right-shift rather than [`FULL_TRAVEL_FINE`] - 1. A resting reading
@@ -803,9 +851,8 @@ impl KeyEntry {
     /// sensor: `inv_scale` is zeroed so the position yields no travel (see
     /// [`KeyEntry::is_calibrated`]).
     const fn apply_calib(&mut self, zero: u16, full: u16) {
-        let zero_lut = lut::lookup(zero);
-        let full_lut = lut::lookup(full);
-        let delta = u32::from(full_lut.saturating_sub(zero_lut));
+        let full_lut = lut::lookup(shift_to_reference(full, zero));
+        let delta = u32::from(full_lut.saturating_sub(LUT_REF_ZERO));
         // Ceiling division of `FULL_TRAVEL_SCALED` by `delta` (0 when
         // `delta == 0`, i.e. a degenerate calibration that the travel hot
         // path then treats as uncalibrated). Rounding up makes the scaled
@@ -816,7 +863,6 @@ impl KeyEntry {
         } else {
             0
         };
-        self.lut_zero = zero_lut;
         self.calib_zero = zero;
         self.calib_full = full;
     }
@@ -1013,11 +1059,12 @@ impl KeyEntry {
     /// Convert a raw ADC reading into a travel value.
     ///
     /// Returns `None` if the position is uncalibrated (`inv_scale == 0`).
-    /// Otherwise: look up the per-reading LUT value, subtract `lut_zero`,
-    /// multiply by the Q16.16 `inv_scale`, and right-shift to drop the
-    /// fractional bits. The result is in fine travel units; the final clamp
-    /// to [`FULL_TRAVEL_FINE`] keeps bottom-of-travel jitter pinned at the
-    /// maximum.
+    /// Otherwise: shift the reading onto the reference curve (see
+    /// [`shift_to_reference`]), look up its LUT value, subtract the LUT value
+    /// at the reference resting point, multiply by the Q16.16 `inv_scale`,
+    /// and round off the fractional bits. The result is in fine
+    /// travel units; the final clamp to [`FULL_TRAVEL_FINE`] keeps
+    /// bottom-of-travel jitter pinned at the maximum.
     #[inline]
     #[optimize(speed)]
     pub const fn travel_from(&self, raw: u16) -> Option<u8> {
@@ -1025,9 +1072,12 @@ impl KeyEntry {
             cold_path();
             return None;
         }
-        let delta = lut::lookup(raw).saturating_sub(self.lut_zero);
+        let delta = lut::lookup(shift_to_reference(raw, self.calib_zero)).saturating_sub(LUT_REF_ZERO);
         let scaled = u32::from(delta).saturating_mul(self.inv_scale);
-        let travel = scaled.wrapping_shr(INV_SCALE_FRAC_BITS).min(u32::from(FULL_TRAVEL_FINE));
+        // Round to nearest like the stock firmware (`(u32)(t + 0.5)`) instead
+        // of truncating, which would read up to one fine unit shallow.
+        let travel =
+            scaled.saturating_add(INV_SCALE_HALF).wrapping_shr(INV_SCALE_FRAC_BITS).min(u32::from(FULL_TRAVEL_FINE));
         Some(u8::try_from(travel).unwrap_or(FULL_TRAVEL_FINE))
     }
 
@@ -1149,6 +1199,19 @@ pub const fn resting_zero(zero: u16) -> u16 {
         zero
     }
 }
+
+/// Shift `raw` so that a key resting at `zero` lines up with
+/// [`REF_ZERO_TRAVEL`] on the transfer curve: `raw + REF_ZERO_TRAVEL - zero`.
+///
+/// This is how the stock firmware applies the polynomial: each key's curve is
+/// translated so its own resting point sits on the reference resting point,
+/// then travel is read relative to that point. Evaluating the curve at the
+/// absolute reading instead would bend the mid-stroke travel of every key
+/// whose resting reading is not exactly [`REF_ZERO_TRAVEL`], because the
+/// polynomial is non-linear. A reading above `zero` shifts above the
+/// reference point and therefore maps to zero travel.
+#[inline]
+const fn shift_to_reference(raw: u16, zero: u16) -> u16 { raw.saturating_add(REF_ZERO_TRAVEL).saturating_sub(zero) }
 
 /// Whether a resting (zero-travel) ADC reading is close enough to
 /// [`REF_ZERO_TRAVEL`] to indicate a working hall sensor at that position.

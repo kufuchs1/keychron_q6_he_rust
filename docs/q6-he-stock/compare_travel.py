@@ -1,3 +1,4 @@
+# Note: an independent Python re-implementation; verify.py (stock code under emulation) is authoritative.
 # Compare stock Q6 HE travel (bit-faithful f32 model of 0x08009CC0) with this repo's LUT approach.
 import numpy as np, struct
 f=lambda v: np.float32(v)
