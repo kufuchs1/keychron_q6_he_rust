@@ -149,25 +149,28 @@ EEPROM image at `0x2000_547C`, and the scan mode byte at `0x2000_33BA`.
 | 0 idle | If held-at-boot flagged: wait for raw > 2820. Then → 1 and **confidence reset to 0** |
 | 1 armed | Wait for **raw ≤ 2199** (absolute); store min = raw, t = now → 3 |
 | 3 pressing | New min → min = raw, t = now. Within 100 of min → t = now. Risen **> 800** above min → peak = raw, n = 0 → 2 |
-| 2 releasing | raw > peak → peak = raw, n = 0. raw < peak − 50 → **abort → 1**. Otherwise store sample; after **8 samples**: if now − t < 1000 ms, `zero_cand = mean8 − 20`, and if `zero_cand − min > 1100`, **confidence += 6** (12 if a per-key flag bit 0 is set, which nothing in this image sets). → 1 either way |
+| 2 releasing | raw > peak → peak = raw, n = 0. raw < peak − 50 → **abort → 1**. Otherwise store sample; after **8 samples**: if now − t < 1000 ms, `zero_cand = mean8 − 20` and score by `range = zero_cand − min`: **> 1100 → +6, > 1000 → +3, > 900 → +2** (12/4/3 if a per-key flag bit 0 is set, which nothing in this image sets). → 1 either way |
 | commit (after scoring) | confidence ≥ 12 → state 4. new zero = zero_cand, new full = min + 80; applied if \|Δzero\| > 10 or \|Δfull\| > 30. Then EEPROM image updated if \|Δzero\| > 15 or \|Δfull\| > 50; otherwise working full is set to **min − 15**. Scales recomputed |
 | 4 committed | Wait for raw > zero_cand + 50 → 0 |
 
-### 5.3 Compared with this repo
+### 5.3 This repo now (stock math, own safeguards kept)
 
 | | stock | this repo |
 |---|---|---|
-| Boot zero estimate | mean of 8 scans − 20 | `ZeroEstimator` blocks of 32 − 20 (`ZERO_TRAVEL_DEAD_ZONE`) |
-| Boot zero acceptance window | [2820, 3500] absolute | REF ± 500 = [2621, 3621] |
-| Boot zero hysteresis | only replace if \|Δ\| > 30 | always replaced |
-| Full after a zero change at boot | reset to zero − 900 | kept (unless implausible) |
-| Key held at boot | keep stored zero, ignore in auto-cal until > 2820 | fall back to REF (3121) |
-| Auto-cal press trigger | raw ≤ 2199 | raw < 2321 (REF − 900 + 100) |
-| Release trigger / bottom jitter | > 800 / 100 | 800 / 100 ✔ |
-| Zero candidate | mean of 8 samples within 50 of peak, − 20 | single peak − 20, after 30 ms dwell |
-| Scoring | range > 1100 → +6 (two cycles commit) | graded 900/1000/1100 → 3/4/12 (one deep cycle commits) |
-| Release-time window | 1000 ms | 1000 ✔ |
-| Commit hysteresis zero / full | 10 / 30 | 10 / 40 |
-| Zero step limit | none | max 50 down per commit |
-| After commit | wait for release > zero + 50; confidence reset when idle | back to idle, confidence reset at commit |
-| full on small change | min − 15 (quirk) | min + 80 |
+| Boot zero estimate | mean of 8 scans − 20 | same ✔ (after 5 discarded scans) |
+| Boot zero acceptance window | [2820, 3500] | same ✔ |
+| Boot zero hysteresis | replace only if \|Δ\| > 30, then full = zero − 900 | same ✔ (zero now stored: EEPROM format v2, v1 still read) |
+| Write-back | when a zero changed and every key was in the window | same ✔ |
+| Key held at boot | keep stored zero; auto-cal waits for > 2820 | same ✔ (reference 3121 if nothing stored) |
+| Dead / floating sensor | readings ignored by the 1200–3500 gate | position disabled (equivalent effect) |
+| Auto-cal trigger / release / bottom jitter | ≤ 2199 / > 800 / ≤ 100 | same ✔ |
+| Zero candidate | mean of 8 readings within 50 of the peak − 20; drop > 50 aborts | same ✔ |
+| Scoring | > 1100: 6, > 1000: 3, > 900: 2; commit at ≥ 12 | same ✔ |
+| Release window | 8th rest reading < 1000 ms after the bottom | same ✔ |
+| Commit hysteresis zero / full; full = min + 80 | 10 / 30 | same ✔ |
+| After commit | wait for raw > zero + 50; confidence cleared on re-arm | same ✔ |
+| Rest dwell | none | **kept**: ≥ 30 ms from peak to the 8th rest reading |
+| Zero step limit | none | **kept**: at most 50 down per commit |
+| `min − 15` full when close to the EEPROM copy | yes | not replicated (quirk) |
+| Auto-cal written to EEPROM | yes (> 15 / > 50 from the copy) | no (boot pass re-measures and stores) |
+| Noise gate before auto-cal | \|Δraw\| > 4 | \|Δraw\| ≥ 10 (`HallCfg::noise_gate`, unchanged) |

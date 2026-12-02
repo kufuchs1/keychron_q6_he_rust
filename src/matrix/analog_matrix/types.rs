@@ -6,37 +6,23 @@ use embassy_time::{Duration, Instant};
 /// Confidence score required before the auto-calibrator updates the live
 /// calibration data for a key.
 ///
-/// Cycles are scored with graded weights (see the `AUTO_CALIB_WEIGHT_*`
-/// constants, mirroring the stock firmware's scheme): one unambiguous
-/// deep cycle reaches the threshold on its own, while marginal cycles need
-/// four confirmations. This converges after a single clean press when the
-/// evidence is strong without giving noisy or shallow cycles more trust.
+/// As in the stock firmware: cycles are scored with graded weights (see the
+/// `AUTO_CALIB_WEIGHT_*` constants), so two deep cycles, four good ones or
+/// six marginal ones commit an update. Confidence is only cleared when the
+/// key re-arms from idle (see [`AutoCalibPhase::Idle`]).
 pub const AUTO_CALIB_CONFIDENCE_THRESHOLD: u8 = 12;
 
-/// Bottom-of-travel ADC jitter tolerance subtracted from [`DEFAULT_FULL_RANGE`]
-/// when computing [`AUTO_CALIB_RELEASE_THRESHOLD`].
-///
-/// A key in the pressing phase must rise at least
-/// [`DEFAULT_FULL_RANGE`] - [`AUTO_CALIB_FULL_JITTER`] counts from its minimum
-/// before release tracking begins. This margin allows for typical jitter at
-/// the physical bottom without prematurely advancing to the releasing phase.
+/// Bottom-of-travel ADC jitter tolerance: while pressing, a reading within
+/// this many counts of the tracked minimum still counts as resting at the
+/// physical bottom and refreshes the bottom timestamp (stock: 100).
 pub const AUTO_CALIB_FULL_JITTER: u16 = 100;
 
-/// ADC value below which a reading is considered a genuine full-travel press
-/// for auto-calibration purposes.
-///
-/// Set [`AUTO_CALIB_FULL_JITTER`] counts above the expected physical bottom so
-/// bottom-of-travel ADC jitter does not require exactly hitting the reference
-/// minimum to count as fully pressed.
-pub const AUTO_CALIB_FULL_TRAVEL_THRESHOLD: u16 =
-    REF_ZERO_TRAVEL.saturating_sub(DEFAULT_FULL_RANGE).saturating_add(AUTO_CALIB_FULL_JITTER);
+/// Absolute ADC value at or below which an armed key counts as fully pressed
+/// and starts an auto-calibration cycle (stock: 2199).
+pub const AUTO_CALIB_FULL_TRAVEL_THRESHOLD: u16 = 2199;
 
-/// Minimum ADC range (zero - full) for a complete press/release cycle to be
-/// scored at all during auto-calibration.
-///
-/// Cycles with a narrower range are likely partial presses or ADC noise and
-/// are discarded without adding confidence; see [`cycle_weight`] for the
-/// graded scoring above this floor.
+/// ADC range (zero candidate - full) a cycle must exceed to be scored at all,
+/// with [`AUTO_CALIB_WEIGHT_MIN`] (stock: more than 900).
 pub const AUTO_CALIB_MIN_RANGE: u16 = 900;
 
 /// Largest downward step of the zero-travel calibration a single
@@ -50,59 +36,59 @@ pub const AUTO_CALIB_MIN_RANGE: u16 = 900;
 /// converge over a few cycles.
 pub const AUTO_CALIB_MAX_ZERO_DROP: u16 = 50;
 
-/// Minimum time the zero candidate must stay unbeaten before the next lower
-/// reading counts as the key resting, in [`coarse_ms_now`] units.
+/// ADC margin above the committed zero a key must rise to before the
+/// auto-calibrator re-arms after a commit (stock: 50).
+pub const AUTO_CALIB_REARM_MARGIN: u16 = 50;
+
+/// Readings within [`AUTO_CALIB_ZERO_JITTER`] of the release peak averaged
+/// into the resting-point candidate (stock: 8).
+pub const AUTO_CALIB_REST_SAMPLES: u8 = 8;
+
+/// Minimum time from the release peak to completing the resting average for
+/// a cycle to be scored, in [`coarse_ms_now`] units.
 ///
-/// A rapid-trigger turnaround spends only a few milliseconds near its apex
-/// before the key goes down again, while a released key rests until the
-/// next press. Without this dwell a mid-travel turnaround would be scored as
+/// A safeguard of this firmware, not in stock: a rapid-trigger turnaround
+/// spends only a few milliseconds near its apex before the key goes down
+/// again, while a released key rests until the next press. Without this
+/// dwell a turnaround that hovers within the jitter band could be scored as
 /// a rest and commit a zero far below the real resting point.
 pub const AUTO_CALIB_MIN_REST_DWELL: u32 = 30;
 
-/// ADC range (zero - full) from which a press/release cycle is scored with
-/// [`AUTO_CALIB_WEIGHT_GOOD`]: deeper than a marginal cycle but short of an
-/// unambiguous full-depth press.
+/// ADC range a cycle must exceed to score [`AUTO_CALIB_WEIGHT_GOOD`]
+/// (stock: more than 1000).
 pub const AUTO_CALIB_RANGE_GOOD: u16 = 1000;
 
-/// ADC range (zero - full) from which a press/release cycle is scored with
-/// [`AUTO_CALIB_WEIGHT_STRONG`]: an unambiguous full-depth press whose
-/// evidence is trusted enough to commit a calibration update on its own.
+/// ADC range a cycle must exceed to score [`AUTO_CALIB_WEIGHT_STRONG`]
+/// (stock: more than 1100).
 pub const AUTO_CALIB_RANGE_STRONG: u16 = 1100;
 
-/// Minimum ADC rise from the full-travel minimum required to transition from
-/// the pressing phase to the releasing phase during auto-calibration.
-///
-/// Set to [`DEFAULT_FULL_RANGE`] - [`AUTO_CALIB_FULL_JITTER`] so the key must
-/// have risen most of the way back toward zero before release tracking begins,
-/// preventing partial lifts from being counted.
+/// ADC rise above the tracked minimum that ends the pressing phase and starts
+/// tracking the release (stock: more than 800).
 pub const AUTO_CALIB_RELEASE_THRESHOLD: u16 = DEFAULT_FULL_RANGE.saturating_sub(AUTO_CALIB_FULL_JITTER);
 
-/// Maximum time between leaving the physical bottom and reaching the release
-/// apex for a press/release cycle to be scored, in [`coarse_ms_now`] units
-/// (~1.024 ms each, so roughly one second).
+/// Maximum time from the last reading at the physical bottom to completing
+/// the resting-point average for a cycle to be scored, in [`coarse_ms_now`]
+/// units (stock: 1000 ms).
 ///
-/// A genuine release flight takes tens of milliseconds. Cycles slower than
-/// this window are long holds (the resting position may have drifted while
-/// the key sat at the bottom) or slow drifts masquerading as cycles, and
-/// must not feed the calibration. The bound matters most with graded
-/// confidence weights, where a single deep cycle can commit an update.
+/// Cycles slower than this are long holds or slow drifts masquerading as
+/// cycles and must not feed the calibration.
 pub const AUTO_CALIB_VALID_RELEASE_WINDOW: u32 = 1000;
 
-/// Confidence points for a cycle with range >= [`AUTO_CALIB_RANGE_GOOD`].
-pub const AUTO_CALIB_WEIGHT_GOOD: u8 = 4;
+/// Confidence points for a cycle with range > [`AUTO_CALIB_RANGE_GOOD`]
+/// (stock: 3).
+pub const AUTO_CALIB_WEIGHT_GOOD: u8 = 3;
 
-/// Confidence points for a cycle with range >= [`AUTO_CALIB_MIN_RANGE`].
-pub const AUTO_CALIB_WEIGHT_MIN: u8 = 3;
+/// Confidence points for a cycle with range > [`AUTO_CALIB_MIN_RANGE`]
+/// (stock: 2).
+pub const AUTO_CALIB_WEIGHT_MIN: u8 = 2;
 
-/// Confidence points for a cycle with range >= [`AUTO_CALIB_RANGE_STRONG`].
-/// Equal to [`AUTO_CALIB_CONFIDENCE_THRESHOLD`], so one such cycle commits.
-pub const AUTO_CALIB_WEIGHT_STRONG: u8 = 12;
+/// Confidence points for a cycle with range > [`AUTO_CALIB_RANGE_STRONG`]
+/// (stock: 6, so two such cycles commit).
+pub const AUTO_CALIB_WEIGHT_STRONG: u8 = 6;
 
-/// Maximum ADC drop from the current zero-travel peak that is treated as
-/// resting-position jitter during the releasing phase of auto-calibration.
-///
-/// Once the ADC has settled within this band below the tracked peak, the
-/// press/release cycle is scored and the machine returns to idle.
+/// Resting-position jitter band below the tracked release peak: readings
+/// within it are averaged as the resting point, a drop below it means the key
+/// was pressed again and aborts the cycle (stock: 50).
 pub const AUTO_CALIB_ZERO_JITTER: u16 = 50;
 
 /// Minimum ADC difference between the current zero-travel calibration and a
@@ -114,13 +100,15 @@ pub const AUTO_CALIB_ZERO_JITTER: u16 = 50;
 /// constants and avoiding unnecessary recomputation.
 pub const AUTO_CALIB_ZERO_UPDATE_THRESHOLD: u16 = 10;
 
+/// ADC value a key held down through the boot zero pass must rise above
+/// before the auto-calibrator considers it (stock: 2820, the lower bound of
+/// the boot resting window).
+pub const BOOT_ZERO_MIN: u16 = 2820;
+
 /// Minimum ADC difference between the current full-travel calibration and a
-/// newly observed full-travel candidate required before committing an update.
-///
-/// Hysteresis band on full-travel updates, wider than
-/// [`AUTO_CALIB_ZERO_UPDATE_THRESHOLD`] because readings at the physical
-/// bottom vary more between presses than readings at rest.
-pub const AUTO_CALIB_FULL_UPDATE_THRESHOLD: u16 = 40;
+/// newly observed full-travel candidate required before committing an update
+/// (stock: more than 30).
+pub const AUTO_CALIB_FULL_UPDATE_THRESHOLD: u16 = 30;
 
 /// ADC counts added to the measured full-travel minimum before storing it as
 /// the calibration floor; see [`full_from_min`].
@@ -211,9 +199,16 @@ pub const TRAVEL_SCALE: u8 = 3;
 /// input into the rapid-trigger extremum tracker.
 pub const ZERO_TRAVEL_DEAD_ZONE: u16 = 20;
 
-/// Samples per block of the boot resting-point estimate; see
-/// [`ZeroEstimator`].
-pub const ZERO_BLOCK_SAMPLES: u16 = 32;
+/// Upper bound of the boot resting window: a boot average above it keeps the
+/// stored zero (stock: 3500). See [`KeyEntry::apply_boot_zero`].
+pub const BOOT_ZERO_MAX: u16 = 3500;
+
+/// The stored zero is only replaced at boot when the new resting candidate
+/// differs from it by more than this (stock: 30).
+pub const BOOT_ZERO_HYSTERESIS: u16 = 30;
+
+/// Full-matrix scans averaged into each key's boot resting reading (stock: 8).
+pub const BOOT_ZERO_SAMPLES: u16 = 8;
 
 /// Compile-time regression tests for the pure per-key logic: the calibration
 /// derivations, the rapid-trigger state machine, and the auto-calibration
@@ -227,10 +222,14 @@ const _: () = {
         KeyEntry {
             ac_confidence: 0,
             ac_full_at: 0,
+            ac_held: false,
             ac_peak_at: 0,
             ac_phase: AutoCalibPhase::Idle,
+            ac_rest_count: 0,
+            ac_rest_sum: 0,
             ac_zero_cand: 0,
             extremum: 0,
+            entry_zero: 0,
             inv_scale: 0,
             pressed: false,
             travel: 0,
@@ -239,12 +238,29 @@ const _: () = {
     }
 
     /// Feed `n` samples of `value` into `est`.
-    const fn feed(est: &mut ZeroEstimator, value: u16, n: u32) {
-        let mut i = 0_u32;
-        while i < n {
-            est.add(value);
+    /// Drive one press/release cycle through the auto-calibrator: arm, press
+    /// to `bottom`, release to `rest`, then [`AUTO_CALIB_REST_SAMPLES`]
+    /// readings alternating `rest` and `rest - 2`, `step` time units apart.
+    /// Returns the time after the last reading.
+    const fn cycle(key: &mut KeyEntry, bottom: u16, rest: u16, start: u32, step: u32) -> u32 {
+        let mut now = start;
+        let readings = [3100_u16, 2600, bottom, bottom.saturating_add(3), 2500, 3000, rest];
+        let mut i = 0_usize;
+        while i < readings.len() {
+            if let Some(&raw) = readings.get(i) {
+                key.auto_calib_step(raw, now);
+            }
+            now = now.saturating_add(step);
             i = i.saturating_add(1);
         }
+        let mut sample = 0_u8;
+        while sample < AUTO_CALIB_REST_SAMPLES {
+            let raw = if sample.is_multiple_of(2) { rest.saturating_sub(2) } else { rest };
+            key.auto_calib_step(raw, now);
+            now = now.saturating_add(step);
+            sample = sample.saturating_add(1);
+        }
+        now
     }
 
     /// Agreement with the stock firmware: `(zero, full, raw, stock travel)`
@@ -327,12 +343,11 @@ const _: () = {
     );
 
     // A position disabled at boot by an implausibly high zero comes back
-    // with the first strong cycle once the sensor reads normally.
+    // with two strong cycles once the sensor reads normally.
     let mut revived = fresh_entry();
     revived.apply_zero(REF_ZERO_TRAVEL.saturating_add(CALIB_ZERO_TOLERANCE).saturating_add(1));
-    revived.auto_calib_step(1900, 0);
-    revived.auto_calib_step(3100, 40);
-    revived.auto_calib_step(3090, 2040);
+    let revived_at = cycle(&mut revived, 1900, 3100, 0, 5);
+    cycle(&mut revived, 1900, 3100, revived_at, 5);
     assert!(revived.is_calibrated(), "a disabled position must be revived by a strong auto-calibration cycle");
 
     // --- Rapid trigger ------------------------------------------------------
@@ -411,130 +426,165 @@ const _: () = {
     );
 
     // --- Auto-calibration ---------------------------------------------------
-    // One unambiguous deep cycle (range >= AUTO_CALIB_RANGE_STRONG) with a
-    // quick, clean release must commit a calibration update on its own.
+    // Stock scoring: a strong cycle (range > 1100) earns 6, so it takes two
+    // to commit. The rest readings average 3149; minus the dead zone that is
+    // the committed zero, and the bottom plus BOTTOM_JITTER the full.
     let mut auto_key = fresh_entry();
     auto_key.apply_zero(REF_ZERO_TRAVEL);
-    auto_key.auto_calib_step(2000, 0); // below the full-travel threshold: Idle -> Pressing
-    auto_key.auto_calib_step(1990, 10); // deeper; new bottom candidate
-    auto_key.auto_calib_step(3100, 50); // decisive rise: Pressing -> Releasing
-    auto_key.auto_calib_step(3105, 60); // still rising; new zero candidate (apex)
-    auto_key.auto_calib_step(3094, 100); // next gated reading after resting at the apex: scored and committed
-    assert!(matches!(auto_key.ac_phase, AutoCalibPhase::Idle), "a settled release must return to Idle");
-    assert!(auto_key.ac_confidence == 0, "a committed update must reset the confidence score");
+    let first_at = cycle(&mut auto_key, 1950, 3150, 0, 5);
+    assert!(auto_key.ac_confidence == AUTO_CALIB_WEIGHT_STRONG, "one strong cycle must score 6");
+    assert!(auto_key.calib_zero == REF_ZERO_TRAVEL, "one strong cycle must not commit");
+    assert!(matches!(auto_key.ac_phase, AutoCalibPhase::Armed), "a scored cycle must re-arm without clearing");
+    let committed_at = cycle(&mut auto_key, 1950, 3150, first_at, 5);
+    assert!(matches!(auto_key.ac_phase, AutoCalibPhase::Committed), "the second strong cycle must commit");
     assert!(
-        auto_key.calib_zero == 3105_u16.saturating_sub(ZERO_TRAVEL_DEAD_ZONE),
-        "the committed zero must be the settled peak minus the dead zone"
+        auto_key.calib_zero == 3149_u16.saturating_sub(ZERO_TRAVEL_DEAD_ZONE),
+        "the committed zero must be the resting average minus the dead zone"
     );
-    assert!(auto_key.is_calibrated(), "a committed update must keep the key calibrated");
-
-    // A deep cycle whose resting point matches the current zero must still
-    // commit the newly observed bottom, so a key that kept the default range
-    // at first boot converges to its real travel.
-    let mut deep = fresh_entry();
-    deep.apply_zero(REF_ZERO_TRAVEL);
-    deep.auto_calib_step(1900, 0);
-    deep.auto_calib_step(3141, 40);
-    deep.auto_calib_step(3130, 2040); // the next press, seconds after a quick release
-    assert!(deep.calib_zero == REF_ZERO_TRAVEL, "a resting point inside the zero hysteresis must not move the zero");
+    assert!(auto_key.calib_full == 1950_u16.saturating_add(BOTTOM_JITTER), "the committed full must be min + 80");
     assert!(
-        deep.calib_full == 1900_u16.saturating_add(BOTTOM_JITTER),
-        "a deeper bottom outside the full hysteresis must be committed"
-    );
-    assert!(
-        matches!(deep.travel_from(deep.calib_full), Some(FULL_TRAVEL_FINE)),
+        matches!(auto_key.travel_from(auto_key.calib_full), Some(FULL_TRAVEL_FINE)),
         "the committed bottom must map to exactly full travel"
     );
+    // After a commit the key only re-arms once it rises the margin above the
+    // committed zero, and re-arming clears the confidence.
+    auto_key.auto_calib_step(3170, committed_at);
+    assert!(matches!(auto_key.ac_phase, AutoCalibPhase::Committed), "rest near the zero must not re-arm");
+    auto_key.auto_calib_step(3180, committed_at.saturating_add(5));
+    assert!(matches!(auto_key.ac_phase, AutoCalibPhase::Idle), "rising past the margin must leave Committed");
+    auto_key.auto_calib_step(3180, committed_at.saturating_add(10));
+    assert!(
+        matches!(auto_key.ac_phase, AutoCalibPhase::Armed) && auto_key.ac_confidence == 0,
+        "re-arming must clear the confidence"
+    );
 
-    // The same cycle with a drawn-out release (outside the release window)
-    // must not be scored: the resting position may have drifted meanwhile.
+    // Graded scoring: cycles with 1000 < range <= 1100 earn 3 each, so four
+    // commit; 900 < range <= 1000 earns 2, so six.
+    let mut good = fresh_entry();
+    good.apply_zero(REF_ZERO_TRAVEL);
+    let mut good_at = 0_u32;
+    let mut good_cycles = 0_u8;
+    while good_cycles < 3 {
+        good_at = cycle(&mut good, 2099, 3150, good_at, 5);
+        good_cycles = good_cycles.saturating_add(1);
+    }
+    assert!(good.ac_confidence == 9, "three good cycles must score 3 each without committing");
+    cycle(&mut good, 2099, 3150, good_at, 5);
+    assert!(matches!(good.ac_phase, AutoCalibPhase::Committed), "four good cycles must commit");
+
+    // A resting average completed outside the release window is not scored.
     let mut slow = fresh_entry();
     slow.apply_zero(REF_ZERO_TRAVEL);
-    slow.auto_calib_step(1990, 0);
-    slow.auto_calib_step(3105, 1200);
-    slow.auto_calib_step(3104, 1210);
+    cycle(&mut slow, 1950, 3150, 0, 100);
     assert!(slow.ac_confidence == 0, "a slow release must not add confidence");
-    assert!(slow.calib_zero == REF_ZERO_TRAVEL, "a slow release must not move the calibration");
 
-    // A shallow cycle (range below AUTO_CALIB_MIN_RANGE) settles cleanly but
-    // scores nothing.
+    // A shallow cycle never starts (raw must reach 2199) or scores nothing.
     let mut shallow = fresh_entry();
     shallow.apply_zero(REF_ZERO_TRAVEL);
-    shallow.auto_calib_step(2300, 0);
-    shallow.auto_calib_step(3150, 20);
-    shallow.auto_calib_step(3149, 40);
-    assert!(shallow.ac_confidence == 0, "a shallow cycle must not add confidence");
+    cycle(&mut shallow, 2250, 3150, 0, 5);
+    assert!(shallow.ac_confidence == 0, "a press above the trigger must not score");
 
-    // A rapid-trigger turnaround mid-travel (the key goes back down within a
-    // few milliseconds of its apex) must not be scored as a rest, however
-    // deep the cycle.
+    // A re-press during the release (a drop of more than 50 below the peak)
+    // aborts the cycle without scoring.
     let mut turnaround = fresh_entry();
     turnaround.apply_zero(REF_ZERO_TRAVEL);
-    turnaround.auto_calib_step(1990, 0);
-    turnaround.auto_calib_step(3000, 20);
-    turnaround.auto_calib_step(2990, 22);
-    assert!(turnaround.ac_confidence == 0, "a turnaround without a rest must not add confidence");
-    assert!(turnaround.calib_zero == REF_ZERO_TRAVEL, "a turnaround must not move the zero");
+    turnaround.auto_calib_step(3100, 0);
+    turnaround.auto_calib_step(1950, 5);
+    turnaround.auto_calib_step(3000, 10);
+    turnaround.auto_calib_step(2900, 15);
+    assert!(
+        matches!(turnaround.ac_phase, AutoCalibPhase::Armed) && turnaround.ac_confidence == 0,
+        "a re-press during the release must abort to Armed without scoring"
+    );
 
-    // A committed lower resting point moves the zero by at most
+    // Safeguard: a resting average completed within the dwell of the peak
+    // (a turnaround hovering near its apex) is not scored.
+    let mut hover = fresh_entry();
+    hover.apply_zero(REF_ZERO_TRAVEL);
+    cycle(&mut hover, 1950, 3150, 0, 2);
+    assert!(hover.ac_confidence == 0, "a rest shorter than the dwell must not score");
+
+    // Safeguard: a committed lower resting point moves the zero by at most
     // AUTO_CALIB_MAX_ZERO_DROP per commit.
     let mut lower = fresh_entry();
     lower.apply_zero(REF_ZERO_TRAVEL);
-    lower.auto_calib_step(1900, 0);
-    lower.auto_calib_step(3021, 40);
-    lower.auto_calib_step(3010, 2040);
+    let lower_at = cycle(&mut lower, 1850, 3021, 0, 5);
+    cycle(&mut lower, 1850, 3021, lower_at, 5);
     assert!(
         lower.calib_zero == REF_ZERO_TRAVEL.saturating_sub(AUTO_CALIB_MAX_ZERO_DROP),
         "a lower resting point must be approached in bounded steps"
     );
 
-    // --- Boot resting-point estimate ----------------------------------------
-    // A key at rest throughout: the plain average.
-    let mut quiet = ZeroEstimator::NEW;
-    feed(&mut quiet, 3100, 512);
-    assert!(matches!(quiet.finish(), Some(3100)), "a key at rest must yield its resting value");
+    // A key held through the boot zero pass is ignored until it rises above
+    // BOOT_ZERO_MIN.
+    let mut held_boot = fresh_entry();
+    held_boot.apply_zero(REF_ZERO_TRAVEL);
+    held_boot.ac_held = true;
+    held_boot.auto_calib_step(2000, 0);
+    held_boot.auto_calib_step(2820, 5);
+    assert!(matches!(held_boot.ac_phase, AutoCalibPhase::Idle), "a held key must stay idle until released");
+    held_boot.auto_calib_step(2821, 10);
+    assert!(
+        matches!(held_boot.ac_phase, AutoCalibPhase::Armed) && !held_boot.ac_held,
+        "a held key must arm once it rises above BOOT_ZERO_MIN"
+    );
 
-    // Alternating noise around the resting value averages out.
-    let mut noisy = ZeroEstimator::NEW;
-    let mut i = 0_u32;
-    while i < 256 {
-        noisy.add(3095);
-        noisy.add(3105);
-        i = i.saturating_add(1);
-    }
-    assert!(matches!(noisy.finish(), Some(3100)), "symmetric noise must average out");
+    // --- Boot resting point
+    // --------------------------------------------------- Stock window [2820,
+    // 3500], dead zone 20, hysteresis 30 against the stored zero; a replaced
+    // zero resets the full to zero - 900.
+    let mut boot = fresh_entry();
+    boot.entry_zero = 3100;
+    boot.entry_full = 2150;
+    assert!(!boot.apply_boot_zero(3140), "a resting point within the hysteresis must keep the stored zero");
+    assert!(boot.calib_zero == 3100 && boot.calib_full == 2150, "the stored calibration must be applied");
+    assert!(boot.apply_boot_zero(3160), "a resting point outside the hysteresis must replace the stored zero");
+    assert!(boot.entry_zero == 3140 && boot.calib_zero == 3140, "the new zero must be the average minus 20");
+    assert!(boot.entry_full == 3140_u16.saturating_sub(DEFAULT_FULL_RANGE), "a replaced zero must reset the full");
 
-    // A single full-scale spike (e.g. a power-up transient) is ignored.
-    let mut spike = ZeroEstimator::NEW;
-    spike.add(4095);
-    feed(&mut spike, 3100, 511);
-    assert!(matches!(spike.finish(), Some(3100)), "a single spike must not move the resting value");
+    // No stored zero (a version 1 block): take the measurement, keep the full.
+    let mut migrated = fresh_entry();
+    migrated.entry_full = 2100;
+    assert!(migrated.apply_boot_zero(3141), "a key without a stored zero must store the measurement");
+    assert!(migrated.entry_zero == 3121 && migrated.entry_full == 2100, "migration must keep the stored full");
 
-    // A key pressed for most of the window and released at the end still
-    // yields its true resting value.
-    let mut touched = ZeroEstimator::NEW;
-    feed(&mut touched, 2000, 400);
-    feed(&mut touched, 3100, 112);
-    assert!(matches!(touched.finish(), Some(3100)), "a key released during the window must yield its rest");
+    // Held through the boot pass: keep the stored zero, flag the key.
+    let mut held_at_boot = fresh_entry();
+    held_at_boot.entry_zero = 3110;
+    assert!(!held_at_boot.apply_boot_zero(2500), "a held key must not change the stored zero");
+    assert!(held_at_boot.calib_zero == 3110 && held_at_boot.ac_held, "a held key keeps its zero and is flagged");
 
-    // A key held throughout yields its held value (resting_zero then falls
-    // back to the reference).
-    let mut held_est = ZeroEstimator::NEW;
-    feed(&mut held_est, 2000, 512);
-    assert!(matches!(held_est.finish(), Some(2000)), "a held key must yield its held value");
-    assert!(ZeroEstimator::NEW.finish().is_none(), "no samples must yield no estimate");
+    // Above the window but plausible: keep the stored zero.
+    let mut high = fresh_entry();
+    high.entry_zero = 3400;
+    assert!(!high.apply_boot_zero(3560) && high.calib_zero == 3400, "above the window the stored zero stays");
+
+    // Dead or missing sensors stay disabled.
+    let mut dead_boot = fresh_entry();
+    dead_boot.entry_zero = 3100;
+    assert!(!dead_boot.apply_boot_zero(100) && !dead_boot.is_calibrated(), "a dead sensor must be disabled");
+    let mut floating = fresh_entry();
+    floating.entry_zero = 3100;
+    assert!(!floating.apply_boot_zero(4095) && !floating.is_calibrated(), "a floating sensor must be disabled");
 
     // --- Scoring and derivation helpers -------------------------------------
-    assert!(cycle_weight(AUTO_CALIB_MIN_RANGE.saturating_sub(1)) == 0, "a sub-minimal range must score nothing");
-    assert!(cycle_weight(AUTO_CALIB_MIN_RANGE) == AUTO_CALIB_WEIGHT_MIN, "the minimal range must score the low weight");
-    assert!(cycle_weight(AUTO_CALIB_RANGE_GOOD) == AUTO_CALIB_WEIGHT_GOOD, "a good range must score the mid weight");
+    // Stock thresholds are exclusive: the range must exceed each bound.
+    assert!(cycle_weight(AUTO_CALIB_MIN_RANGE) == 0, "a range at the minimum must score nothing");
     assert!(
-        cycle_weight(AUTO_CALIB_RANGE_STRONG) == AUTO_CALIB_WEIGHT_STRONG,
+        cycle_weight(AUTO_CALIB_MIN_RANGE.saturating_add(1)) == AUTO_CALIB_WEIGHT_MIN,
+        "a range just above the minimum must score the low weight"
+    );
+    assert!(
+        cycle_weight(AUTO_CALIB_RANGE_GOOD.saturating_add(1)) == AUTO_CALIB_WEIGHT_GOOD,
+        "a good range must score the mid weight"
+    );
+    assert!(
+        cycle_weight(AUTO_CALIB_RANGE_STRONG.saturating_add(1)) == AUTO_CALIB_WEIGHT_STRONG,
         "a strong range must score the high weight"
     );
     assert!(
-        AUTO_CALIB_WEIGHT_STRONG >= AUTO_CALIB_CONFIDENCE_THRESHOLD,
-        "one strong cycle must be able to commit on its own"
+        AUTO_CALIB_WEIGHT_STRONG.saturating_mul(2) >= AUTO_CALIB_CONFIDENCE_THRESHOLD,
+        "two strong cycles must commit"
     );
 
     assert!(
@@ -586,20 +636,28 @@ const _: () = {
 
 /// Phase the auto-calibrator is currently in for a single key.
 ///
-/// The state machine follows `Idle → Pressing → Releasing → Idle`. A cycle
-/// is scored only when the key completes a genuine full-press and a clean
-/// release. A re-press that occurs during the releasing phase resets to `Idle`
-/// without scoring; an insufficient lift from full travel stays in `Pressing`
-/// until the key rises far enough to enter `Releasing`.
+/// Mirrors the stock firmware's per-key state machine:
+/// `Idle → Armed → Pressing → Releasing → Armed …`, and after an update
+/// `Committed → Idle`. A cycle is scored when the key completes a press to
+/// the physical bottom and comes back to rest; a re-press during the release
+/// aborts the cycle back to `Armed` without scoring.
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub enum AutoCalibPhase {
-    /// Waiting for the key to be pressed past
+    /// Waiting for a reading at or below
     /// [`AUTO_CALIB_FULL_TRAVEL_THRESHOLD`].
+    Armed,
+    /// An update was just committed; waiting for the key to rise
+    /// [`AUTO_CALIB_REARM_MARGIN`] above the committed zero.
+    Committed,
+    /// Not yet armed. Arming clears the confidence score; a key held down
+    /// during the boot zero pass is only armed once it rises above
+    /// [`BOOT_ZERO_MIN`].
     #[default]
     Idle,
     /// Key is pressed; tracking the minimum ADC reading (deepest travel).
     Pressing,
-    /// Key is releasing; tracking the maximum ADC reading (zero travel).
+    /// Key is releasing; tracking the peak and averaging the readings that
+    /// settle within [`AUTO_CALIB_ZERO_JITTER`] of it.
     Releasing,
 }
 
@@ -609,9 +667,6 @@ pub struct HallCfg {
     /// Minimum travel threshold in mm/20 units (1 = 0.05 mm) before a key is
     /// considered actuated.
     pub actuation_pt:           u8           = 20,
-    /// Number of full-matrix passes averaged together during zero-travel
-    /// calibration.
-    pub calib_passes:           u32          = 512,
     /// Duration of the full-travel sampling window during first-boot
     /// calibration.
     pub full_calib_duration:    Duration     = Duration::from_secs(180),
@@ -697,88 +752,6 @@ pub enum KeyCalibState {
     Waiting,
 }
 
-/// Streaming estimate of one key's resting (zero-travel) ADC value from the
-/// boot calibration passes.
-///
-/// Samples are averaged in blocks of [`ZERO_BLOCK_SAMPLES`], and the result
-/// is the second-highest block average:
-///
-/// - a single outlier (a spike, a power-up transient) moves only one block
-///   average, which is then not the one chosen;
-/// - a key touched for part of the window only lowers the blocks it was pressed
-///   in (lower ADC = more travel), so the blocks where it was at rest still
-///   give its true resting value, as long as it rested for at least two blocks;
-/// - for a key at rest throughout it matches the plain average to within a
-///   fraction of a count.
-///
-/// A key held for the whole window yields its held value, which
-/// [`resting_zero`] then replaces with the reference.
-#[derive(Clone, Copy)]
-pub struct ZeroEstimator {
-    /// Highest block average so far.
-    best:   u16,
-    /// Number of completed blocks.
-    blocks: u16,
-    /// Samples in the current block.
-    count:  u16,
-    /// Second-highest block average so far.
-    second: u16,
-    /// Sum of the samples in the current block.
-    sum:    u32,
-}
-
-impl ZeroEstimator {
-    /// No samples yet.
-    pub const NEW: Self = Self { best: 0, blocks: 0, count: 0, second: 0, sum: 0 };
-
-    /// Add one ADC sample.
-    pub const fn add(&mut self, raw: u16) {
-        self.sum = self.sum.saturating_add(u32::from(raw));
-        self.count = self.count.saturating_add(1);
-        if self.count >= ZERO_BLOCK_SAMPLES {
-            let mean = self.mean();
-            self.push(mean);
-            self.sum = 0;
-            self.count = 0;
-        }
-    }
-
-    /// The resting estimate: the second-highest block average, or with
-    /// fewer than two complete blocks the best available average; `None`
-    /// without any sample.
-    #[must_use = "returns the estimate without side effects"]
-    pub const fn finish(self) -> Option<u16> {
-        match self.blocks {
-            0 if self.count == 0 => None,
-            0 => Some(self.mean()),
-            1 => Some(self.best),
-            _ => Some(self.second),
-        }
-    }
-
-    /// Average of the current block's samples.
-    const fn mean(&self) -> u16 {
-        let avg = match self.sum.checked_div(u32::from(self.count)) {
-            Some(avg) => avg,
-            None => 0,
-        };
-        u16::try_from(avg).unwrap_or(u16::MAX)
-    }
-
-    /// Record a completed block average.
-    const fn push(&mut self, mean: u16) {
-        if mean > self.best {
-            self.second = self.best;
-            self.best = mean;
-        } else if mean > self.second {
-            self.second = mean;
-        } else {
-            // Neither of the two highest blocks.
-        }
-        self.blocks = self.blocks.saturating_add(1);
-    }
-}
-
 /// All per-key data accessed on every scan iteration, in a single flat struct.
 ///
 /// Fields are listed alphabetically. The STM32F401's Cortex-M4 has no data
@@ -794,7 +767,7 @@ impl ZeroEstimator {
 #[derive(Default)]
 pub struct KeyEntry {
     /// Confidence score; raised per scored cycle by the graded
-    /// `AUTO_CALIB_WEIGHT_*` values, reset after an update.
+    /// `AUTO_CALIB_WEIGHT_*` values, cleared when the key re-arms.
     pub ac_confidence: u8,
     /// Timestamp ([`coarse_ms_now`] units) of the last reading at the
     /// physical bottom, used by the release-time bound.
@@ -802,13 +775,20 @@ pub struct KeyEntry {
     /// Candidate full-travel ADC minimum tracked during the pressing phase.
     /// Initialised to `u16::MAX` so the first genuine press overwrites it.
     pub ac_full_cand:  u16 = u16::MAX,
-    /// Timestamp ([`coarse_ms_now`] units) of the latest zero-candidate peak
-    /// in the releasing phase: the release apex, used for the release-time
-    /// bound and the rest dwell.
+    /// Key was held down during the boot zero pass; it is not armed until it
+    /// rises above [`BOOT_ZERO_MIN`].
+    pub ac_held:       bool,
+    /// Timestamp ([`coarse_ms_now`] units) of the latest release peak, used
+    /// for the rest dwell.
     pub ac_peak_at:    u32,
     /// Current phase of the auto-calibration state machine.
     pub ac_phase:      AutoCalibPhase,
-    /// Candidate zero-travel ADC peak tracked during the releasing phase.
+    /// Readings averaged so far into the resting-point candidate.
+    pub ac_rest_count: u8,
+    /// Sum of the readings averaged so far into the resting-point candidate.
+    pub ac_rest_sum:   u16,
+    /// Release peak while releasing; the resting-point candidate (average
+    /// minus [`ZERO_TRAVEL_DEAD_ZONE`]) once a cycle has been scored.
     pub ac_zero_cand:  u16,
     /// Raw ADC at full travel currently in use; stored for drift detection in
     /// [`KeyEntry::update_calib_if_drifted`].
@@ -820,6 +800,9 @@ pub struct KeyEntry {
     /// Combined with a freshly measured zero reading on each boot to derive
     /// the hot-path fields via [`KeyEntry::apply_zero`].
     pub entry_full:    u16 = REF_ZERO_TRAVEL.saturating_sub(DEFAULT_FULL_RANGE),
+    /// Persistent resting (zero-travel) ADC reading loaded from / stored to
+    /// EEPROM; 0 when none is stored (first boot or a version 1 block).
+    pub entry_zero:    u16,
     /// Local extremum for rapid-trigger in fine travel units (peak while
     /// pressed, trough while released). Starts at zero travel, the trough of a
     /// released key at rest, and is reset to `new_travel` on every
@@ -840,6 +823,47 @@ pub struct KeyEntry {
 }
 
 impl KeyEntry {
+    /// Apply the boot zero pass to this key the way the stock firmware does,
+    /// given the average `mean` of [`BOOT_ZERO_SAMPLES`] scans. Returns whether
+    /// the stored calibration changed and should be written back.
+    ///
+    /// - `mean` inside `[BOOT_ZERO_MIN, BOOT_ZERO_MAX]`: the candidate is the
+    ///   mean minus [`ZERO_TRAVEL_DEAD_ZONE`]. It replaces the stored zero only
+    ///   if it differs by more than [`BOOT_ZERO_HYSTERESIS`], and then the
+    ///   stored full is reset to `zero - DEFAULT_FULL_RANGE`. Without a stored
+    ///   zero (version 1 block) the candidate is stored and the full kept.
+    /// - Below [`BOOT_ZERO_MIN`] (key held down): the stored zero is kept and
+    ///   the key is flagged so the auto-calibrator waits for its release.
+    /// - Above [`BOOT_ZERO_MAX`]: the stored zero is kept.
+    ///
+    /// Without a stored zero, [`REF_ZERO_TRAVEL`] stands in. A reading below
+    /// the travel range or implausibly far above the reference (a dead or
+    /// missing sensor) disables the position, as before.
+    pub const fn apply_boot_zero(&mut self, mean: u16) -> bool {
+        if mean < VALID_RAW_MIN || !zero_plausible(mean) && mean > REF_ZERO_TRAVEL {
+            self.apply_zero(mean);
+            return false;
+        }
+        if mean >= BOOT_ZERO_MIN && mean <= BOOT_ZERO_MAX {
+            let candidate = mean.saturating_sub(ZERO_TRAVEL_DEAD_ZONE);
+            let changed = self.entry_zero == 0 || self.entry_zero.abs_diff(candidate) > BOOT_ZERO_HYSTERESIS;
+            if changed {
+                if self.entry_zero != 0 {
+                    self.entry_full = candidate.saturating_sub(DEFAULT_FULL_RANGE);
+                }
+                self.entry_zero = candidate;
+            }
+            self.apply_zero(self.entry_zero);
+            return changed;
+        }
+        if mean < BOOT_ZERO_MIN {
+            self.ac_held = true;
+        }
+        let stored = if self.entry_zero == 0 { REF_ZERO_TRAVEL } else { self.entry_zero };
+        self.apply_zero(stored);
+        false
+    }
+
     /// Recompute the hot-path calibration fields from `zero` and `full` ADC
     /// readings.
     ///
@@ -891,31 +915,84 @@ impl KeyEntry {
         self.apply_calib(resting, full);
     }
 
+    /// The releasing phase of [`KeyEntry::auto_calib_step`]: track the peak,
+    /// average the readings that settle near it, then score the cycle and
+    /// commit once the confidence threshold is reached.
+    const fn auto_calib_release_step(&mut self, raw: u16, now: u32) {
+        if raw > self.ac_zero_cand {
+            // Still rising: a new peak restarts the resting average.
+            self.ac_zero_cand = raw;
+            self.ac_peak_at = now;
+            self.ac_rest_count = 0;
+            self.ac_rest_sum = 0;
+            return;
+        }
+        if self.ac_zero_cand.saturating_sub(raw) > AUTO_CALIB_ZERO_JITTER {
+            // Pressed again before coming to rest: abort without scoring.
+            self.ac_phase = AutoCalibPhase::Armed;
+            return;
+        }
+        self.ac_rest_sum = self.ac_rest_sum.saturating_add(raw);
+        self.ac_rest_count = self.ac_rest_count.saturating_add(1);
+        if self.ac_rest_count < AUTO_CALIB_REST_SAMPLES {
+            return;
+        }
+        self.ac_phase = AutoCalibPhase::Armed;
+        // Stock scores only when the resting average completes within the
+        // release window of leaving the bottom (wrapping_sub handles timestamp
+        // wraparound); the dwell additionally rejects a rapid-trigger
+        // turnaround that hovered near its apex.
+        if now.wrapping_sub(self.ac_full_at) >= AUTO_CALIB_VALID_RELEASE_WINDOW
+            || now.wrapping_sub(self.ac_peak_at) < AUTO_CALIB_MIN_REST_DWELL
+        {
+            return;
+        }
+        let mean = self.ac_rest_sum.checked_div(u16::from(AUTO_CALIB_REST_SAMPLES)).unwrap_or(0);
+        self.ac_zero_cand = mean.saturating_sub(ZERO_TRAVEL_DEAD_ZONE);
+        let range = self.ac_zero_cand.saturating_sub(self.ac_full_cand);
+        self.ac_confidence = self.ac_confidence.saturating_add(cycle_weight(range));
+        if self.ac_confidence < AUTO_CALIB_CONFIDENCE_THRESHOLD {
+            return;
+        }
+        cold_path();
+        self.ac_phase = AutoCalibPhase::Committed;
+        // A lower resting point is approached in bounded steps; see
+        // AUTO_CALIB_MAX_ZERO_DROP. Only a trusted zero is stepped; a position
+        // disabled by an implausible zero takes the candidate at once so it
+        // can come back.
+        let new_zero = if self.is_calibrated() {
+            self.ac_zero_cand.max(self.calib_zero.saturating_sub(AUTO_CALIB_MAX_ZERO_DROP))
+        } else {
+            self.ac_zero_cand
+        };
+        let new_full = full_from_min(new_zero, self.ac_full_cand);
+        self.update_calib_if_drifted(new_zero, new_full);
+    }
+
     /// Advance the auto-calibration state machine with a new ADC reading.
     ///
     /// Called on every scan reading that passes the noise gate, before the
     /// travel computation and rapid-trigger logic; `now` is the current
-    /// [`coarse_ms_now`] timestamp. Watches complete press/release cycles
-    /// and refines the live calibration once the graded confidence score
-    /// reaches [`AUTO_CALIB_CONFIDENCE_THRESHOLD`], compensating for
-    /// temperature and mechanical drift without requiring a manual
-    /// re-calibration.
-    ///
-    /// A cycle is scored only when the ADC range (zero - full) meets
-    /// [`AUTO_CALIB_MIN_RANGE`], the release apex was reached within
-    /// [`AUTO_CALIB_VALID_RELEASE_WINDOW`] of last touching the physical
-    /// bottom, *and* the key then stayed at the apex for at least
-    /// [`AUTO_CALIB_MIN_REST_DWELL`]; partial presses, rapid-trigger
-    /// turnarounds, noisy readings, and drawn-out releases are discarded.
-    /// Deeper cycles score more (`AUTO_CALIB_WEIGHT_*`), so one unambiguous
-    /// full-depth press is enough to commit. Updated calibration takes effect
-    /// immediately on the next travel computation within the same scan pass.
-    #[inline]
-    #[optimize(speed)]
+    /// [`coarse_ms_now`] timestamp. Follows the stock firmware's algorithm
+    /// (thresholds, 8-reading resting average, graded scoring, commit
+    /// hysteresis, re-arm margin), plus two safeguards of this firmware: a
+    /// minimum rest dwell after the release peak
+    /// ([`AUTO_CALIB_MIN_REST_DWELL`]) and a bounded downward zero step per
+    /// commit ([`AUTO_CALIB_MAX_ZERO_DROP`]).
     pub const fn auto_calib_step(&mut self, raw: u16, now: u32) {
         match self.ac_phase {
             AutoCalibPhase::Idle => {
-                if raw < AUTO_CALIB_FULL_TRAVEL_THRESHOLD {
+                if self.ac_held {
+                    if raw <= BOOT_ZERO_MIN {
+                        return;
+                    }
+                    self.ac_held = false;
+                }
+                self.ac_confidence = 0;
+                self.ac_phase = AutoCalibPhase::Armed;
+            },
+            AutoCalibPhase::Armed => {
+                if raw <= AUTO_CALIB_FULL_TRAVEL_THRESHOLD {
                     self.ac_full_cand = raw;
                     self.ac_full_at = now;
                     self.ac_phase = AutoCalibPhase::Pressing;
@@ -926,71 +1003,23 @@ impl KeyEntry {
                     // Key is pressing deeper; track the running minimum.
                     self.ac_full_cand = raw;
                     self.ac_full_at = now;
-                } else if raw.saturating_sub(self.ac_full_cand) >= AUTO_CALIB_RELEASE_THRESHOLD {
-                    // Reading has risen decisively above the tracked minimum;
-                    // bottom-of-travel jitter or a partial early lift stays in
-                    // Pressing rather than advancing.
+                } else if raw.saturating_sub(self.ac_full_cand) <= AUTO_CALIB_FULL_JITTER {
+                    // Still at the physical bottom: refresh the bottom
+                    // timestamp so the release window measures the release.
+                    self.ac_full_at = now;
+                } else if raw.saturating_sub(self.ac_full_cand) > AUTO_CALIB_RELEASE_THRESHOLD {
                     self.ac_zero_cand = raw;
                     self.ac_peak_at = now;
+                    self.ac_rest_count = 0;
+                    self.ac_rest_sum = 0;
                     self.ac_phase = AutoCalibPhase::Releasing;
-                } else if raw.saturating_sub(self.ac_full_cand) <= AUTO_CALIB_FULL_JITTER {
-                    // Still at the physical bottom (within jitter of the
-                    // tracked minimum). Refresh the bottom timestamp so the
-                    // release-time bound measures the release flight, not
-                    // how long the key was held down.
-                    self.ac_full_at = now;
                 } else {
-                    // Partial lift between the jitter band and the release
-                    // threshold; stay in Pressing.
+                    // Partial lift; stay in Pressing.
                 }
             },
-            AutoCalibPhase::Releasing => {
-                if raw > self.ac_zero_cand {
-                    // Key still rising; update the zero-travel peak.
-                    self.ac_zero_cand = raw;
-                    self.ac_peak_at = now;
-                } else {
-                    // ADC has stopped rising: either settled within jitter
-                    // after resting at the apex (score the cycle), turned
-                    // around mid-travel (rapid trigger), or dropped sharply
-                    // (key re-pressed mid-release). All cases return to Idle;
-                    // only the rested case also scores.
-                    if self.ac_zero_cand.saturating_sub(raw) <= AUTO_CALIB_ZERO_JITTER
-                        && now.wrapping_sub(self.ac_peak_at) >= AUTO_CALIB_MIN_REST_DWELL
-                    {
-                        let range = self.ac_zero_cand.saturating_sub(self.ac_full_cand);
-                        // Score the cycle only if the release flight (bottom
-                        // to apex) was quick (wrapping_sub handles timestamp
-                        // wraparound), with deeper cycles earning more
-                        // confidence. The flight is measured to the apex, not
-                        // to this reading, which only arrives with the next
-                        // press, arbitrarily later.
-                        if self.ac_peak_at.wrapping_sub(self.ac_full_at) < AUTO_CALIB_VALID_RELEASE_WINDOW {
-                            self.ac_confidence = self.ac_confidence.saturating_add(cycle_weight(range));
-                        }
-
-                        if self.ac_confidence >= AUTO_CALIB_CONFIDENCE_THRESHOLD {
-                            cold_path();
-                            self.ac_confidence = 0;
-
-                            // A lower resting point is approached in bounded
-                            // steps; see AUTO_CALIB_MAX_ZERO_DROP.
-                            // Only a trusted zero is stepped; a position
-                            // disabled by an implausible zero takes the
-                            // candidate at once so it can come back.
-                            let candidate = self.ac_zero_cand.saturating_sub(ZERO_TRAVEL_DEAD_ZONE);
-                            let new_zero = if self.is_calibrated() {
-                                candidate.max(self.calib_zero.saturating_sub(AUTO_CALIB_MAX_ZERO_DROP))
-                            } else {
-                                candidate
-                            };
-                            let new_full = full_from_min(new_zero, self.ac_full_cand);
-
-                            // Only commit the update if the new zero differs
-                            // meaningfully from the current one.
-                            self.update_calib_if_drifted(new_zero, new_full);
-                        }
-                    }
+            AutoCalibPhase::Releasing => self.auto_calib_release_step(raw, now),
+            AutoCalibPhase::Committed => {
+                if raw > self.ac_zero_cand.saturating_add(AUTO_CALIB_REARM_MARGIN) {
                     self.ac_phase = AutoCalibPhase::Idle;
                 }
             },
@@ -1119,18 +1148,18 @@ pub fn coarse_ms_now() -> u32 {
 /// Grade a press/release cycle's confidence weight from its observed ADC
 /// range (zero - full).
 ///
-/// Deeper cycles are stronger evidence of the key's true endpoints:
-/// [`AUTO_CALIB_RANGE_STRONG`] earns enough to commit an update on its own,
-/// [`AUTO_CALIB_RANGE_GOOD`] needs three confirmations,
-/// [`AUTO_CALIB_MIN_RANGE`] four, and anything narrower scores nothing.
+/// Deeper cycles are stronger evidence of the key's true endpoints. With the
+/// stock weights, two cycles beyond [`AUTO_CALIB_RANGE_STRONG`], four beyond
+/// [`AUTO_CALIB_RANGE_GOOD`] or six beyond [`AUTO_CALIB_MIN_RANGE`] reach
+/// [`AUTO_CALIB_CONFIDENCE_THRESHOLD`]; anything narrower scores nothing.
 #[must_use = "returns the confidence weight without side effects"]
 #[inline]
 pub const fn cycle_weight(range: u16) -> u8 {
-    if range >= AUTO_CALIB_RANGE_STRONG {
+    if range > AUTO_CALIB_RANGE_STRONG {
         AUTO_CALIB_WEIGHT_STRONG
-    } else if range >= AUTO_CALIB_RANGE_GOOD {
+    } else if range > AUTO_CALIB_RANGE_GOOD {
         AUTO_CALIB_WEIGHT_GOOD
-    } else if range >= AUTO_CALIB_MIN_RANGE {
+    } else if range > AUTO_CALIB_MIN_RANGE {
         AUTO_CALIB_WEIGHT_MIN
     } else {
         0

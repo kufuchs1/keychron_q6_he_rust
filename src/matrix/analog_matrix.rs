@@ -113,7 +113,7 @@ impl AdcPart {
 /// two-phase calibration:
 ///
 /// 1. **Zero-travel pass** - all keys fully released; the firmware averages
-///    `HallCfg::calib_passes` reads per key. Backlight signals amber.
+///    `BOOT_ZERO_SAMPLES` scans per key. Backlight signals amber.
 /// 2. **Full-travel pass** - user presses every key to the bottom within
 ///    `HallCfg::full_calib_duration`; each key must be held for
 ///    [`types::CALIB_HOLD_DURATION_MS`] before it is accepted and its LED turns
@@ -122,13 +122,15 @@ impl AdcPart {
 /// After all keys are accepted a
 /// [`types::CALIB_SETTLE_AFTER_ALL_DONE`]
 /// window continues sampling to capture the true bottom-out ADC. Validated
-/// entries are written to the FT24C64 EEPROM and verified by read-back. On all
-/// subsequent boots only full-travel data is loaded from EEPROM; zero-travel
-/// is re-measured fresh to compensate for temperature drift.
+/// entries (resting and bottom reading per key) are written to the FT24C64
+/// EEPROM and verified by read-back. On every later boot the resting point is
+/// re-measured like the stock firmware does: the stored zero is replaced (and
+/// written back) only when it moved by more than the boot hysteresis.
 ///
-/// During normal operation the auto-calibrator silently refines both zero and
-/// full-travel values on every press/release cycle, keeping the scanner
-/// accurate as the sensor drifts over time without requiring user interaction.
+/// During normal operation the auto-calibrator refines both zero and
+/// full-travel values from complete press/release cycles, with the stock
+/// firmware's thresholds and scoring, keeping the scanner accurate as the
+/// sensor drifts without requiring user interaction.
 pub struct AnalogHallMatrix {
     /// ADC peripherals and channels grouped for split-borrow compatibility.
     adc_part: AdcPart,
@@ -199,10 +201,16 @@ impl AnalogHallMatrix {
         {
             let mut seq = self.adc_part.configure_sequence();
             if loaded {
-                // Re-measure zero travel on every boot to compensate for
-                // temperature drift; full-travel data comes from EEPROM.
-                let zero_raw = calibration::calibrate_zero_raw(&mut self.cols, &mut seq, &mut buf, self.cfg).await;
-                calibration::apply_calib(&mut self.keys, &zero_raw);
+                // Re-measure the resting point on every boot, as stock does:
+                // the stored zero is only replaced when it moved by more than
+                // the hysteresis, and the change is written back when every
+                // key was cleanly at rest.
+                let means = calibration::measure_zero_raw(&mut self.cols, &mut seq, &mut buf).await;
+                if calibration::apply_boot_zero(&mut self.keys, &means) {
+                    // A failed write is retried on the next boot, which
+                    // measures the same change again.
+                    let _stored = calibration::store_calib(&mut self.eeprom, &mut self.crc, &self.keys).await;
+                }
             } else {
                 calibration::run_first_boot_calib(
                     &mut self.cols,

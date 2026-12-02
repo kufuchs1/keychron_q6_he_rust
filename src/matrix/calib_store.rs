@@ -6,27 +6,39 @@ use crate::{
 use core::mem::size_of;
 use embassy_stm32::crc::Crc;
 
-/// Pre-computed buffer length for the HE matrix.
-pub const CALIB_BUF_LEN: usize = total_len(ROW, COL);
+/// Pre-computed buffer length for the HE matrix (current format).
+pub const CALIB_BUF_LEN: usize = total_len(ROW, COL, ENTRY_LEN);
 /// Byte length of the trailing CRC field.
 const CRC_LEN: usize = size_of::<u32>();
 /// EEPROM word address at which the calibration block begins.
 pub const EEPROM_BASE_ADDR: u16 = 0x0000;
-/// Byte length of a single serialized entry (one u16 full-travel value).
-const ENTRY_LEN: usize = size_of::<u16>();
+/// Byte length of a single serialized entry: the resting (zero-travel) and
+/// bottom (full-travel) ADC readings, u16 each.
+const ENTRY_LEN: usize = size_of::<u16>().saturating_mul(2);
+
+/// Byte length of a single entry in the version 1 format (full travel only).
+const ENTRY_LEN_V1: usize = size_of::<u16>();
 /// Byte length of the header: magic + version.
 const HEADER_LEN: usize = size_of::<u32>().saturating_add(size_of::<u8>());
-/// Format version. Increment on any incompatible layout change to force a
-/// first-boot re-calibration when old EEPROM data is found.
-const VERSION: u8 = 1;
+/// Format version. Increment on any incompatible layout change; blocks with an
+/// unknown version force a first-boot re-calibration.
+///
+/// Version 1 stored only the full-travel reading per key. Version 2 adds the
+/// resting reading, which the boot pass compares against (stock-style
+/// hysteresis). Version 1 blocks are still read, with the resting reading
+/// unknown.
+const VERSION: u8 = 2;
+
+/// The previous format version, still accepted on read.
+const VERSION_V1: u8 = 1;
 /// Magic number identifying a valid Q6 HE calibration block.
 const MAGIC: u32 = 0x5136_4845;
 
 /// Compile-time guards on the serialized block.
 ///
 /// The block (starting at [`EEPROM_BASE_ADDR`]) must fit the FT24C64, and the
-/// framing is pinned: 4-byte magic + 1-byte version + `ROW * COL` 2-byte
-/// entries + 4-byte CRC = 261 bytes for this matrix. If the pin fires, the
+/// framing is pinned: 4-byte magic + 1-byte version + `ROW * COL` 4-byte
+/// entries + 4-byte CRC = 513 bytes for this matrix. If the pin fires, the
 /// on-EEPROM layout changed - bump [`VERSION`] so blocks written by older
 /// firmware are rejected (forcing a re-calibration) instead of misread, then
 /// update the pinned length.
@@ -35,7 +47,8 @@ const _: () = {
         usize::from(EEPROM_BASE_ADDR).saturating_add(CALIB_BUF_LEN) <= EEPROM_SIZE,
         "calibration block must fit the FT24C64"
     );
-    assert!(CALIB_BUF_LEN == 261, "serialized layout changed; bump VERSION and update this pin");
+    assert!(CALIB_BUF_LEN == 513, "serialized layout changed; bump VERSION and update this pin");
+    assert!(total_len(ROW, COL, ENTRY_LEN_V1) == 261, "the version 1 layout is fixed");
 };
 
 /// Copy exactly `N` bytes from `buf[start..end]` into a fixed-size array.
@@ -80,9 +93,9 @@ fn crc32_of(crc: &mut Crc<'_>, data: &[u8]) -> u32 {
 /// Entries are written in column-major order (col outer, row inner) matching
 /// the in-memory layout, so no transposition is needed.
 ///
-/// Format: magic (4 B LE) | version (1 B) | entries (COL×ROW×2 B LE) | CRC-32
-/// (4 B LE). `buf` must be at least `total_len(ROW, COL)` bytes (see
-/// [`total_len`]).
+/// Format: magic (4 B LE) | version (1 B) | entries (COL×ROW × {zero, full},
+/// 2 B LE each) | CRC-32 (4 B LE). A zero of 0 means no resting reading is
+/// stored for that key.
 pub fn serialize(keys: &KeyMatrix, buf: &mut [u8; CALIB_BUF_LEN], crc: &mut Crc<'_>) {
     // Write magic number, 4 bytes little-endian.
     if let Some(dst) = buf.get_mut(0..size_of::<u32>()) {
@@ -96,11 +109,13 @@ pub fn serialize(keys: &KeyMatrix, buf: &mut [u8; CALIB_BUF_LEN], crc: &mut Crc<
     // per-entry offset bookkeeping, and the zip bounds both sides at once.
     // Keys are flattened in column-major order, matching the in-memory
     // layout, so no transposition is needed.
-    let crc_start = total_len(ROW, COL).saturating_sub(CRC_LEN);
+    let crc_start = CALIB_BUF_LEN.saturating_sub(CRC_LEN);
     if let Some(entry_bytes) = buf.get_mut(HEADER_LEN..crc_start) {
         let (chunks, _) = entry_bytes.as_chunks_mut::<ENTRY_LEN>();
         for (dst, key) in chunks.iter_mut().zip(keys.as_flattened()) {
-            *dst = key.entry_full.to_le_bytes();
+            let [z0, z1] = key.entry_zero.to_le_bytes();
+            let [f0, f1] = key.entry_full.to_le_bytes();
+            *dst = [z0, z1, f0, f1];
         }
     }
     // Compute CRC over the header + all entry bytes.
@@ -115,9 +130,12 @@ pub fn serialize(keys: &KeyMatrix, buf: &mut [u8; CALIB_BUF_LEN], crc: &mut Crc<
 ///
 /// Validates the magic number, version byte, and CRC-32 checksum.
 /// Returns `true` and populates
+/// [`KeyEntry::entry_zero`](crate::matrix::analog_matrix::types::KeyEntry::entry_zero)
+/// and
 /// [`KeyEntry::entry_full`](crate::matrix::analog_matrix::types::KeyEntry::entry_full)
-/// for every position in `out` on success. Returns `false` without modifying
-/// `out` on any validation failure, including a VERSION mismatch which rejects
+/// for every position in `out` on success (a version 1 block leaves the zero
+/// unknown, 0). Returns `false` without modifying `out` on any validation
+/// failure, including an unknown version, which rejects
 /// data written by an incompatible layout.
 pub fn try_deserialize(buf: &[u8], out: &mut KeyMatrix, crc: &mut Crc<'_>) -> bool {
     if buf.len() < CALIB_BUF_LEN {
@@ -129,13 +147,15 @@ pub fn try_deserialize(buf: &[u8], out: &mut KeyMatrix, crc: &mut Crc<'_>) -> bo
     if u32::from_le_bytes(magic_bytes) != MAGIC {
         return false;
     }
-    // Validate version byte.
+    // Validate version byte; version 1 blocks are shorter (full travel only).
     let Some(&stored_version) = buf.get(size_of::<u32>()) else { return false };
-    if stored_version != VERSION {
-        return false;
-    }
+    let entry_len = match stored_version {
+        VERSION => ENTRY_LEN,
+        VERSION_V1 => ENTRY_LEN_V1,
+        _ => return false,
+    };
     // Validate CRC over header + entries.
-    let crc_end = total_len(ROW, COL);
+    let crc_end = total_len(ROW, COL, entry_len);
     let data_end = crc_end.saturating_sub(CRC_LEN);
     // None must not be silently replaced with 0 (0 is a valid CRC value).
     let Some(stored_crc_bytes) = read_array::<4>(buf, data_end, crc_end) else { return false };
@@ -148,17 +168,30 @@ pub fn try_deserialize(buf: &[u8], out: &mut KeyMatrix, crc: &mut Crc<'_>) -> bo
     // slot. The entry region is validated in full before the first write, so
     // a validation failure can never leave `out` partially updated.
     let Some(entry_bytes) = buf.get(HEADER_LEN..data_end) else { return false };
+    if entry_len == ENTRY_LEN_V1 {
+        let (chunks, remainder) = entry_bytes.as_chunks::<ENTRY_LEN_V1>();
+        if !remainder.is_empty() || chunks.len() != ROW.saturating_mul(COL) {
+            return false;
+        }
+        for (key, &chunk) in out.as_flattened_mut().iter_mut().zip(chunks.iter()) {
+            key.entry_zero = 0;
+            key.entry_full = u16::from_le_bytes(chunk);
+        }
+        return true;
+    }
     let (chunks, remainder) = entry_bytes.as_chunks::<ENTRY_LEN>();
     if !remainder.is_empty() || chunks.len() != ROW.saturating_mul(COL) {
         return false;
     }
-    for (key, &chunk) in out.as_flattened_mut().iter_mut().zip(chunks.iter()) {
-        key.entry_full = u16::from_le_bytes(chunk);
+    for (key, &[z0, z1, f0, f1]) in out.as_flattened_mut().iter_mut().zip(chunks.iter()) {
+        key.entry_zero = u16::from_le_bytes([z0, z1]);
+        key.entry_full = u16::from_le_bytes([f0, f1]);
     }
     true
 }
 
-/// Compute the total serialized byte length for a `rows × cols` matrix.
-pub const fn total_len(rows: usize, cols: usize) -> usize {
-    HEADER_LEN.saturating_add(rows.saturating_mul(cols).saturating_mul(ENTRY_LEN)).saturating_add(CRC_LEN)
+/// Compute the total serialized byte length for a `rows × cols` matrix with
+/// `entry_len`-byte entries.
+pub const fn total_len(rows: usize, cols: usize, entry_len: usize) -> usize {
+    HEADER_LEN.saturating_add(rows.saturating_mul(cols).saturating_mul(entry_len)).saturating_add(CRC_LEN)
 }
