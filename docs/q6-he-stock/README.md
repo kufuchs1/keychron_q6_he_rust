@@ -174,3 +174,24 @@ EEPROM image at `0x2000_547C`, and the scan mode byte at `0x2000_33BA`.
 | `min − 15` full when close to the EEPROM copy | yes | not replicated (quirk) |
 | Auto-cal written to EEPROM | yes (> 15 / > 50 from the copy) | no (boot pass re-measures and stores) |
 | Noise gate before auto-cal | \|Δraw\| > 4 | \|Δraw\| ≥ 10 (`HallCfg::noise_gate`, unchanged) |
+
+### 5.4 Verification under emulation
+
+`verify_autocal.py` runs stock's auto-calibration (`0x0800_907C`, timers hooked, EEPROM writes stubbed) and this
+repo's `auto_calib_step` on the same 4000 random typing streams. The streams include full and partial presses,
+re-presses during the release, slow releases and resting drift, gated like stock (|Δraw| > 4).
+
+| Result | Streams |
+|---|---|
+| final calibration identical | 3983 |
+| … with confidence and state also identical | 3980 |
+| differs: stock dropped the zero by more than 50 in one commit (repo safeguard steps by 50) | 16 |
+| differs: stock scored a rest completed < 30 ms after the peak (repo dwell safeguard) | 1 |
+| unexplained | **0** |
+
+```bash
+python3 docs/q6-he-stock/verify_autocal.py q6_he_ansi_encoder_v1.2.1_2506191145.bin 4000
+```
+
+The boot zero pass (§5.1) is covered by compile-time tests of `KeyEntry::apply_boot_zero` against the decoded rules.
+It was not emulated: the stock scan task depends on the ADC/DMA hardware state.
