@@ -22,8 +22,9 @@ use crate::{
     },
     usb_state::USB_ACTIVE,
 };
-use core::{array::from_fn, future::pending};
+use core::{array::from_fn, future::pending, mem::swap};
 use embassy_futures::{
+    join::join,
     select::{Either, select},
     yield_now,
 };
@@ -289,15 +290,18 @@ impl AnalogHallMatrix {
 }
 
 /// Run one full matrix pass: for each column, yield to the executor (doubling
-/// as the column settle delay), read all row ADCs into `buf`, advance the
-/// HC164 walking-one, and hand the readings to `on_col` together with the
-/// column index.
+/// as the column settle delay), read all row ADCs, advance the HC164
+/// walking-one, and hand the readings to `on_col` together with the column
+/// index.
 ///
-/// Shared by every calibration pass and the sequential suspend/resume passes
-/// in `scan`, so the column-sequencing protocol stays in one place and cannot
-/// drift between them. Only the full-rate scan loop (`scan::active_scan`)
-/// does not use it: it pipelines processing into the DMA window instead of
-/// running it after the read.
+/// Pipelined like the full-rate scan loop (`scan::active_scan`): while a
+/// column converts, `on_col` runs on the previous column's readings, and the
+/// last column is handed over once the pass is done. `buf` is the conversion
+/// buffer; the second buffer lives here.
+///
+/// Shared by every calibration pass and the suspend/resume passes in `scan`,
+/// so the column-sequencing protocol stays in one place and cannot drift
+/// between them.
 async fn scan_pass<F>(
     cols: &mut Hc164Cols<'_>,
     seq: &mut ConfiguredSequence<'_, adc::Adc>,
@@ -306,11 +310,18 @@ async fn scan_pass<F>(
 ) where
     F: FnMut(usize, &[u16; ROW]),
 {
+    let mut prev = [0_u16; ROW];
     cols.reset();
     for col in 0..COL {
         yield_now().await;
-        seq.read(buf).await;
+        join(seq.read(buf), async {
+            if let Some(done_col) = col.checked_sub(1) {
+                on_col(done_col, &prev);
+            }
+        })
+        .await;
         cols.advance();
-        on_col(col, buf);
+        swap(buf, &mut prev);
     }
+    on_col(COL.saturating_sub(1), &prev);
 }
