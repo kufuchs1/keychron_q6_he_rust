@@ -17,13 +17,16 @@ use crate::{
     layout::{COL, ROW},
     matrix::{
         analog_matrix::types::KeyEntry,
-        calib_store::{CALIB_BUF_LEN, EEPROM_BASE_ADDR, try_deserialize},
+        calib_store::{self, CALIB_BUF_LEN, EEPROM_BASE_ADDR, try_deserialize},
         hc164_cols::Hc164Cols,
     },
     usb_state::USB_ACTIVE,
 };
 use core::{array::from_fn, future::pending};
-use embassy_futures::yield_now;
+use embassy_futures::{
+    select::{Either, select},
+    yield_now,
+};
 use embassy_stm32::{
     Peri,
     adc::{Adc, ConfiguredSequence, SampleTime},
@@ -209,7 +212,7 @@ impl AnalogHallMatrix {
                 if calibration::apply_boot_zero(&mut self.keys, &means) {
                     // A failed write is retried on the next boot, which
                     // measures the same change again.
-                    let _stored = calibration::store_calib(&mut self.eeprom, &mut self.crc, &self.keys).await;
+                    let _stored = calibration::store_calib(&mut self.eeprom, &mut self.crc, &self.keys, false).await;
                 }
             } else {
                 calibration::run_first_boot_calib(
@@ -230,7 +233,11 @@ impl AnalogHallMatrix {
                 pending::<()>().await;
             }
         };
-        scan::run(
+        // The stored calibration of this session, patched and rewritten by
+        // the store task whenever the auto-calibrator updates a key.
+        let mut block = [0_u8; CALIB_BUF_LEN];
+        calib_store::serialize(&self.keys, &mut block, &mut self.crc);
+        let scan = scan::run(
             &mut self.cols,
             &mut self.keys,
             &mut self.adc_part,
@@ -238,8 +245,11 @@ impl AnalogHallMatrix {
             &mut self.wake,
             &mut usb,
             self.cfg,
-        )
-        .await
+        );
+        let store = calibration::run_calib_store(&mut self.eeprom, &mut self.crc, &mut block);
+        match select(scan, store).await {
+            Either::First(never) | Either::Second(never) => never,
+        }
     }
 }
 

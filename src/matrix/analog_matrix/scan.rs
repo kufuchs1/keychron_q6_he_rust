@@ -20,6 +20,7 @@ use crate::{
         analog_matrix::{
             AdcPart,
             KeyMatrix,
+            calibration::{CALIB_UPDATES, CalibUpdate},
             scan_pass,
             types::{HallCfg, KeyEntry, RtTuning, VALID_RAW_MAX, VALID_RAW_MIN, coarse_ms_now},
         },
@@ -29,7 +30,7 @@ use crate::{
     usb_state::{UsbReceiver, wait_active},
 };
 use core::{
-    hint::{cold_path, likely},
+    hint::{cold_path, likely, unlikely},
     mem::swap,
 };
 use embassy_futures::{
@@ -107,6 +108,15 @@ fn process_column(keys: &mut KeyMatrix, readings: &[u16; ROW], col: usize, tunin
             cold_path();
             *slot = Some(now_pressed);
         }
+        if unlikely(entry.ac_store_pending) {
+            cold_path();
+            let update = CalibUpdate {
+                full:  entry.entry_full,
+                index: col.saturating_mul(ROW).saturating_add(row),
+                zero:  entry.entry_zero,
+            };
+            entry.ac_store_pending = CALIB_UPDATES.try_send(update).is_err();
+        }
     }
     transitions
 }
@@ -129,7 +139,7 @@ fn step_key(entry: &mut KeyEntry, raw_reading: u16, tuning: RtTuning, now: &mut 
     let raw = raw_reading.clamp(VALID_RAW_MIN, VALID_RAW_MAX);
 
     // Skip if the reading has not changed beyond the noise gate.
-    if likely(entry.last_raw.abs_diff(raw) < tuning.noise_gate) {
+    if likely(entry.last_raw.abs_diff(raw) <= tuning.noise_gate) {
         return None;
     }
 

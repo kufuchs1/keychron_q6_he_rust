@@ -126,6 +126,26 @@ pub fn serialize(keys: &KeyMatrix, buf: &mut [u8; CALIB_BUF_LEN], crc: &mut Crc<
     }
 }
 
+/// Replace the entry of key `index` (column-major, as in [`serialize`]) in a
+/// serialized block and refresh its CRC.
+///
+/// Returns `false`, leaving `buf` unchanged, if `index` is out of range.
+pub fn set_entry(buf: &mut [u8; CALIB_BUF_LEN], index: usize, zero: u16, full: u16, crc: &mut Crc<'_>) -> bool {
+    let start = HEADER_LEN.saturating_add(index.saturating_mul(ENTRY_LEN));
+    let crc_start = CALIB_BUF_LEN.saturating_sub(CRC_LEN);
+    let Some(entry) = buf.get_mut(start..start.saturating_add(ENTRY_LEN)).filter(|_| start < crc_start) else {
+        return false;
+    };
+    let [z0, z1] = zero.to_le_bytes();
+    let [f0, f1] = full.to_le_bytes();
+    entry.copy_from_slice(&[z0, z1, f0, f1]);
+    let checksum = buf.get(..crc_start).map_or(0, |data| crc32_of(crc, data));
+    if let Some(dst) = buf.get_mut(crc_start..) {
+        dst.copy_from_slice(&checksum.to_le_bytes());
+    }
+    true
+}
+
 /// Attempt to deserialize a calibration block from `buf` into `out`.
 ///
 /// Validates the magic number, version byte, and CRC-32 checksum.

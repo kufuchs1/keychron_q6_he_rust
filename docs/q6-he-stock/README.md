@@ -119,7 +119,7 @@ python3 docs/q6-he-stock/verify.py q6_he_ansi_encoder_v1.2.1_2506191145.bin 709b
 
 | | stock | repo |
 |---|---|---|
-| Noise gate | skip if `|Δraw| ≤ 4` | skip if `|Δraw| < 10` |
+| Noise gate | skip if `|Δraw| ≤ 4` | same ✔ (was `< 10`) |
 | Default rest for an empty calibration | `zero = 3000` | `REF_ZERO_TRAVEL = 3121` |
 | Default full for an empty calibration | `zero − 900` | `zero − DEFAULT_FULL_RANGE (900)` ✔ |
 | Travel units | 1/60 mm, 240 = 4.0 mm | 1/60 mm (`FULL_TRAVEL_FINE = 240`) ✔ |
@@ -160,7 +160,7 @@ EEPROM image at `0x2000_547C`, and the scan mode byte at `0x2000_33BA`.
 | Boot zero estimate | mean of 8 scans − 20 | same ✔ (after 5 discarded scans) |
 | Boot zero acceptance window | [2820, 3500] | same ✔ |
 | Boot zero hysteresis | replace only if \|Δ\| > 30, then full = zero − 900 | same ✔ (zero now stored: EEPROM format v2, v1 still read) |
-| Write-back | when a zero changed and every key was in the window | same ✔ |
+| Write-back | when a zero changed and every key was in the window | same ✔ (block rewrite, no chip erase) |
 | Key held at boot | keep stored zero; auto-cal waits for > 2820 | same ✔ (reference 3121 if nothing stored) |
 | Dead / floating sensor | readings ignored by the 1200–3500 gate | position disabled (equivalent effect) |
 | Auto-cal trigger / release / bottom jitter | ≤ 2199 / > 800 / ≤ 100 | same ✔ |
@@ -171,9 +171,9 @@ EEPROM image at `0x2000_547C`, and the scan mode byte at `0x2000_33BA`.
 | After commit | wait for raw > zero + 50; confidence cleared on re-arm | same ✔ |
 | Rest dwell | none | **kept**: ≥ 30 ms from peak to the 8th rest reading |
 | Zero step limit | none | **kept**: at most 50 down per commit |
-| `min − 15` full when close to the EEPROM copy | yes | not replicated (quirk) |
-| Auto-cal written to EEPROM | yes (> 15 / > 50 from the copy) | no (boot pass re-measures and stores) |
-| Noise gate before auto-cal | \|Δraw\| > 4 | \|Δraw\| ≥ 10 (`HallCfg::noise_gate`, unchanged) |
+| `min − 15` full when close to the EEPROM copy | yes | same ✔ |
+| Auto-cal written to EEPROM | when > 15 / > 50 from the stored copy | same ✔ (store task, concurrent with scanning) |
+| Noise gate | \|Δraw\| > 4 | same ✔ (`HallCfg::noise_gate = 4`) |
 
 ### 5.4 Verification under emulation
 

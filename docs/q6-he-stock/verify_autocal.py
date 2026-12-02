@@ -4,14 +4,14 @@ auto-calibration (0x0800907C) running under Unicorn.
 usage: python3 verify_autocal.py <stock q6_he_ansi_encoder_v1.2.1.bin> [n_streams]
 
 Random typing streams (full presses, partial presses, re-presses during the release,
-slow releases, resting drift) are gated like stock (|Δraw| > 4) and fed to both; the
-final calibration (zero, full) and the confidence are compared.
+slow releases, resting drift) are gated like stock (|Δraw| > 4) and fed to both. The
+live calibration (zero, full), the stored (EEPROM) calibration and the confidence are
+compared. The stored calibration starts either equal to the live one or far from it,
+so both commit paths are exercised: write-back, and stock's "min - 15" full.
 Known, intended differences are classified rather than counted as failures:
   * DROP:  stock commits a zero more than 50 below the current one (repo steps by 50)
   * DWELL: stock scored a resting average completed < 30 ms after the release peak
             (repo skips it)
-Stock's "min - 15" write when an update is close to the EEPROM copy is suppressed by
-keeping the EEPROM copy far away (that quirk is deliberately not replicated).
 """
 import os, pathlib, random, subprocess, sys, tempfile, collections
 HERE = pathlib.Path(__file__).resolve().parent
@@ -27,7 +27,8 @@ mod analog_matrix {
 }
 use std::io::{BufRead, Write};
 use analog_matrix::types::{AutoCalibPhase, KeyEntry};
-/// stdin per line: "zero full raw:t raw:t ..." -> "calib_zero calib_full confidence phase"
+/// stdin per line: "zero full ezero efull raw:t ..." ->
+/// "calib_zero calib_full confidence phase entry_zero entry_full"
 fn main() {
     let mut out = std::io::BufWriter::new(std::io::stdout());
     for line in std::io::stdin().lock().lines() {
@@ -35,16 +36,20 @@ fn main() {
         let mut it = line.split_whitespace();
         let zero: u16 = it.next().unwrap().parse().unwrap();
         let full: u16 = it.next().unwrap().parse().unwrap();
+        let ezero: u16 = it.next().unwrap().parse().unwrap();
+        let efull: u16 = it.next().unwrap().parse().unwrap();
         let mut k = KeyEntry::default();
         k.entry_full = full;
         k.apply_zero(zero);
+        k.entry_zero = ezero;
+        k.entry_full = efull;
         for ev in it {
             let (r, t) = ev.split_once(':').unwrap();
             k.auto_calib_step(r.parse().unwrap(), t.parse().unwrap());
         }
         let ph = match k.ac_phase { AutoCalibPhase::Idle => 0, AutoCalibPhase::Armed => 1, AutoCalibPhase::Releasing => 2,
                                     AutoCalibPhase::Pressing => 3, AutoCalibPhase::Committed => 4 };
-        writeln!(out, "{} {} {} {}", k.calib_zero, k.calib_full, k.ac_confidence, ph).unwrap();
+        writeln!(out, "{} {} {} {} {} {}", k.calib_zero, k.calib_full, k.ac_confidence, ph, k.entry_zero, k.entry_full).unwrap();
     }
 }
 '''
@@ -105,12 +110,12 @@ for _ in range(N):
     zero, ev = stream(rng)
     ev = gated(ev)
     full = zero - 900
-    reset_key(0, 0, zero, full, eep=(1000, 300))
+    eep = (zero, full) if rng.random() < 0.5 else (zero - rng.randint(0, 60), full + rng.randint(-80, 80))
+    reset_key(0, 0, zero, full, eep=eep)
     expected_flags = set()
     peak = peak_t = None
     for r, t in ev:
         before, st0 = get_cal(CAL, 0, 0), state(0, 0)
-        set_cal(EEP, 0, 0, 1000, 300)          # keep the EEPROM copy far: no "min - 15" quirk
         feed(0, 0, r, t)
         after, st1 = get_cal(CAL, 0, 0), state(0, 0)
         if after != before and after[0] < before[0] - 50: expected_flags.add('DROP')
@@ -118,15 +123,15 @@ for _ in range(N):
         elif st0[0] >> 4 == 2 and peak is not None and r > peak: peak, peak_t = r, t
         if st1[1] > st0[1] and peak_t is not None and t - peak_t < 30: expected_flags.add('DWELL')
     st = state(0, 0)
-    cases.append((zero, full, ev, get_cal(CAL, 0, 0), st[1], st[0] >> 4, expected_flags))
-    lines.append(f"{zero} {full} " + ' '.join(f"{r}:{t}" for r, t in ev))
+    cases.append((zero, full, ev, get_cal(CAL, 0, 0), st[1], st[0] >> 4, expected_flags, get_cal(EEP, 0, 0)))
+    lines.append(f"{zero} {full} {eep[0]} {eep[1]} " + ' '.join(f"{r}:{t}" for r, t in ev))
 res = subprocess.run([h / 'target/release/autocal-harness'], input='\n'.join(lines) + '\n',
                      capture_output=True, text=True, check=True).stdout.splitlines()
 tally = collections.Counter(); bad = []
-for (zero, full, ev, (sz, sf), sconf, sph, flags), line in zip(cases, res):
-    rz, rf, rconf, rph = map(int, line.split())
-    if (rz, rf) == (sz, sf):
-        tally['calibration identical'] += 1
+for (zero, full, ev, (sz, sf), sconf, sph, flags, seep), line in zip(cases, res):
+    rz, rf, rconf, rph, rez, ref_ = map(int, line.split())
+    if (rz, rf, rez, ref_) == (sz, sf, *seep):
+        tally['live and stored calibration identical'] += 1
         tally['  of which confidence+state also identical'] += (rconf, rph) == (sconf, sph)
         continue
     if 'DROP' in flags: tally['differs: stock zero drop > 50 (repo safeguard)'] += 1; continue

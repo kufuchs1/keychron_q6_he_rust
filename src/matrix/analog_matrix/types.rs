@@ -36,9 +36,23 @@ pub const AUTO_CALIB_MIN_RANGE: u16 = 900;
 /// converge over a few cycles.
 pub const AUTO_CALIB_MAX_ZERO_DROP: u16 = 50;
 
+/// Distance below the observed bottom at which the stock firmware sets the
+/// live full when an auto-calibration update is too close to the stored
+/// calibration to be written back (stock: 15). See
+/// [`KeyEntry::update_calib_if_drifted`].
+pub const AUTO_CALIB_QUIRK_FULL_MARGIN: u16 = 15;
+
 /// ADC margin above the committed zero a key must rise to before the
 /// auto-calibrator re-arms after a commit (stock: 50).
 pub const AUTO_CALIB_REARM_MARGIN: u16 = 50;
+
+/// Difference in full travel from the stored calibration above which an
+/// auto-calibration update is written to the EEPROM (stock: more than 50).
+pub const AUTO_CALIB_STORE_FULL_THRESHOLD: u16 = 50;
+
+/// Difference in zero from the stored calibration above which an
+/// auto-calibration update is written to the EEPROM (stock: more than 15).
+pub const AUTO_CALIB_STORE_ZERO_THRESHOLD: u16 = 15;
 
 /// Readings within [`AUTO_CALIB_ZERO_JITTER`] of the release peak averaged
 /// into the resting-point candidate (stock: 8).
@@ -183,8 +197,8 @@ const LUT_REF_ZERO: u16 = lut::lookup(REF_ZERO_TRAVEL);
 /// configuration step of quantisation slop. [`HallCfg`] stays in 0.05 mm
 /// units; [`RtTuning::from_cfg`] converts to fine units once at startup.
 ///
-/// 0.05 mm is the finest honest configuration step for this sensor: the
-/// 10-count noise gate spans roughly 0.045 mm of travel deep in the stroke
+/// 0.05 mm is the finest honest configuration step for this sensor: ADC
+/// noise of ~10 counts spans roughly 0.045 mm of travel deep in the stroke
 /// and up to about 0.1 mm near rest (the hall response is flattest there),
 /// so finer steps would be indistinguishable in practice.
 pub const TRAVEL_SCALE: u8 = 3;
@@ -227,6 +241,7 @@ const _: () = {
             ac_phase: AutoCalibPhase::Idle,
             ac_rest_count: 0,
             ac_rest_sum: 0,
+            ac_store_pending: false,
             ac_zero_cand: 0,
             extremum: 0,
             entry_zero: 0,
@@ -443,6 +458,12 @@ const _: () = {
     );
     assert!(auto_key.calib_full == 1950_u16.saturating_add(BOTTOM_JITTER), "the committed full must be min + 80");
     assert!(
+        auto_key.ac_store_pending
+            && auto_key.entry_zero == auto_key.calib_zero
+            && auto_key.entry_full == auto_key.calib_full,
+        "an update far from the stored calibration must become the stored calibration and be written back"
+    );
+    assert!(
         matches!(auto_key.travel_from(auto_key.calib_full), Some(FULL_TRAVEL_FINE)),
         "the committed bottom must map to exactly full travel"
     );
@@ -456,6 +477,24 @@ const _: () = {
     assert!(
         matches!(auto_key.ac_phase, AutoCalibPhase::Armed) && auto_key.ac_confidence == 0,
         "re-arming must clear the confidence"
+    );
+
+    // An update close to the stored calibration (within 15 / 50) is applied
+    // for this session only, with the stock firmware's full of min - 15.
+    let mut quirk = fresh_entry();
+    quirk.entry_zero = REF_ZERO_TRAVEL;
+    quirk.entry_full = 2041;
+    quirk.apply_zero(3100);
+    let quirk_at = cycle(&mut quirk, 1950, 3150, 0, 5);
+    cycle(&mut quirk, 1950, 3150, quirk_at, 5);
+    assert!(quirk.calib_zero == 3129, "the update must still be applied");
+    assert!(
+        quirk.calib_full == 1950_u16.saturating_sub(AUTO_CALIB_QUIRK_FULL_MARGIN),
+        "an update close to the stored calibration must use min - 15 for the full"
+    );
+    assert!(
+        !quirk.ac_store_pending && quirk.entry_zero == REF_ZERO_TRAVEL && quirk.entry_full == 2041,
+        "an update close to the stored calibration must not be written back"
     );
 
     // Graded scoring: cycles with 1000 < range <= 1100 earn 3 each, so four
@@ -670,8 +709,10 @@ pub struct HallCfg {
     /// Duration of the full-travel sampling window during first-boot
     /// calibration.
     pub full_calib_duration:    Duration     = Duration::from_secs(180),
-    /// Raw ADC delta below which readings are treated as noise and discarded.
-    pub noise_gate:             u16          = 10,
+    /// Raw ADC delta at or below which a reading is treated as noise and
+    /// discarded (stock: 4, i.e. only readings that moved by more than 4
+    /// counts are processed).
+    pub noise_gate:             u16          = 4,
     /// How far above the actuation point a pressed key must rise to be
     /// released unconditionally, in mm/20 units (6 = 0.3 mm, as in the stock
     /// firmware). Stops a key resting at the actuation point from chattering.
@@ -693,7 +734,7 @@ pub struct RtTuning {
     /// Minimum travel threshold before a key is considered actuated, in
     /// fine travel units.
     pub act_threshold:       u8,
-    /// Raw ADC delta below which readings are treated as noise.
+    /// Raw ADC delta at or below which readings are treated as noise.
     pub noise_gate:          u16,
     /// Travel below which a pressed key is released unconditionally and a
     /// released key fully resets: the actuation point minus the release
@@ -787,6 +828,9 @@ pub struct KeyEntry {
     pub ac_rest_count: u8,
     /// Sum of the readings averaged so far into the resting-point candidate.
     pub ac_rest_sum:   u16,
+    /// The stored calibration (`entry_*`) was updated by the auto-calibrator
+    /// and still has to be written to the EEPROM.
+    pub ac_store_pending: bool,
     /// Release peak while releasing; the resting-point candidate (average
     /// minus [`ZERO_TRAVEL_DEAD_ZONE`]) once a cycle has been scored.
     pub ac_zero_cand:  u16,
@@ -966,7 +1010,7 @@ impl KeyEntry {
             self.ac_zero_cand
         };
         let new_full = full_from_min(new_zero, self.ac_full_cand);
-        self.update_calib_if_drifted(new_zero, new_full);
+        self.update_calib_if_drifted(new_zero, new_full, self.ac_full_cand);
     }
 
     /// Advance the auto-calibration state machine with a new ADC reading.
@@ -1110,23 +1154,40 @@ impl KeyEntry {
         Some(u8::try_from(travel).unwrap_or(FULL_TRAVEL_FINE))
     }
 
-    /// Update calibration if `new_zero` or `new_full` differs meaningfully
-    /// from the value currently in use, avoiding unnecessary recalculation due
-    /// to noise.
+    /// Commit an auto-calibration result the way the stock firmware does.
     ///
-    /// Prevents small fluctuations from repeatedly rewriting the derived
-    /// constants when the endpoints shift only within normal drift bounds.
+    /// Nothing happens unless the zero moved by more than
+    /// [`AUTO_CALIB_ZERO_UPDATE_THRESHOLD`] or the full by more than
+    /// [`AUTO_CALIB_FULL_UPDATE_THRESHOLD`] from the live calibration. Then:
+    ///
+    /// - If the result differs from the stored calibration (`entry_*`) by more
+    ///   than [`AUTO_CALIB_STORE_ZERO_THRESHOLD`] /
+    ///   [`AUTO_CALIB_STORE_FULL_THRESHOLD`], it becomes the stored calibration
+    ///   and is flagged for writing to the EEPROM (`ac_store_pending`).
+    /// - Otherwise it is applied for this session only, and, like stock, with
+    ///   the full set [`AUTO_CALIB_QUIRK_FULL_MARGIN`] below the observed
+    ///   bottom `observed_min` instead of [`BOTTOM_JITTER`] above it.
     ///
     /// An implausible new zero is never committed: it would disable the key
     /// mid-session instead of refining it.
-    pub const fn update_calib_if_drifted(&mut self, new_zero: u16, new_full: u16) {
+    pub const fn update_calib_if_drifted(&mut self, new_zero: u16, new_full: u16, observed_min: u16) {
         if !zero_plausible(new_zero) {
             return;
         }
-        if self.calib_zero.abs_diff(new_zero) > AUTO_CALIB_ZERO_UPDATE_THRESHOLD
-            || self.calib_full.abs_diff(new_full) > AUTO_CALIB_FULL_UPDATE_THRESHOLD
+        if self.calib_zero.abs_diff(new_zero) <= AUTO_CALIB_ZERO_UPDATE_THRESHOLD
+            && self.calib_full.abs_diff(new_full) <= AUTO_CALIB_FULL_UPDATE_THRESHOLD
         {
+            return;
+        }
+        if self.entry_zero.abs_diff(new_zero) > AUTO_CALIB_STORE_ZERO_THRESHOLD
+            || self.entry_full.abs_diff(new_full) > AUTO_CALIB_STORE_FULL_THRESHOLD
+        {
+            self.entry_zero = new_zero;
+            self.entry_full = new_full;
+            self.ac_store_pending = true;
             self.apply_calib(new_zero, new_full);
+        } else {
+            self.apply_calib(new_zero, observed_min.saturating_sub(AUTO_CALIB_QUIRK_FULL_MARGIN).max(VALID_RAW_MIN));
         }
     }
 }

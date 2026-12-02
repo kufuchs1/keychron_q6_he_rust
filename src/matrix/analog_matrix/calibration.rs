@@ -34,11 +34,27 @@ use crate::{
 };
 use core::hint::{likely, unlikely};
 use embassy_stm32::{adc::ConfiguredSequence, crc::Crc, i2c::mode::Master, pac::adc};
+use embassy_sync::{blocking_mutex::raw::CriticalSectionRawMutex, channel::Channel};
 use embassy_time::{Duration, Instant};
 
 /// Scans discarded at the start of the boot zero measurement, as in the
 /// stock firmware: the first readings after power-up are unreliable.
 const ZERO_DISCARD_PASSES: u8 = 5;
+
+/// Auto-calibration results waiting for [`run_calib_store`]. A full channel
+/// only delays an update: the key keeps it pending and retries.
+pub(super) static CALIB_UPDATES: Channel<CriticalSectionRawMutex, CalibUpdate, 8> = Channel::new();
+
+/// An auto-calibration result that became the stored calibration of one key
+/// and has to be written to the EEPROM.
+pub(super) struct CalibUpdate {
+    /// Full-travel reading to store.
+    pub full:  u16,
+    /// Column-major key index (`col * ROW + row`), as serialized.
+    pub index: usize,
+    /// Resting reading to store.
+    pub zero:  u16,
+}
 
 /// Recompute the hot-path calibration fields
 /// for every key from the zero-travel readings in `zero_raw`, using the
@@ -111,9 +127,39 @@ pub(super) async fn measure_zero_raw(
     })
 }
 
+/// Write auto-calibration results to the EEPROM as they arrive, like the stock
+/// firmware does, concurrently with the scan loop so the I2C transfers never
+/// stall scanning.
+///
+/// `block` must hold the serialized calibration of the current session. Each
+/// update patches its key's entry and the CRC, then the whole block is
+/// rewritten (no erase), so a block left in an older format is upgraded on the
+/// first write. A failed write is retried with the next update; the boot pass
+/// re-measures and stores the zero in any case.
+pub(super) async fn run_calib_store(
+    eeprom: &mut Ft24c64<'_, Master>,
+    crc: &mut Crc<'_>,
+    block: &mut [u8; CALIB_BUF_LEN],
+) -> ! {
+    loop {
+        let update = CALIB_UPDATES.receive().await;
+        if calib_store::set_entry(block, update.index, update.zero, update.full, crc) {
+            let _written = eeprom.write(EEPROM_BASE_ADDR, block).await;
+        }
+    }
+}
+
 /// Serialize `keys` into the calibration block, write it to the EEPROM and
 /// verify it by reading it back. Returns whether the verified write succeeded.
-pub(super) async fn store_calib(eeprom: &mut Ft24c64<'_, Master>, crc: &mut Crc<'_>, keys: &KeyMatrix) -> bool {
+///
+/// With `erase` the whole device is blanked first (first-boot calibration,
+/// which takes about a second); the boot write-back only rewrites the block.
+pub(super) async fn store_calib(
+    eeprom: &mut Ft24c64<'_, Master>,
+    crc: &mut Crc<'_>,
+    keys: &KeyMatrix,
+    erase: bool,
+) -> bool {
     let mut eeprom_buf = [0_u8; CALIB_BUF_LEN];
     calib_store::serialize(keys, &mut eeprom_buf, crc);
     // Verify by reading back into a separate buffer and comparing it byte
@@ -121,7 +167,7 @@ pub(super) async fn store_calib(eeprom: &mut Ft24c64<'_, Master>, crc: &mut Crc<
     // read never delivered. The read-back buffer starts as the bitwise
     // inverse of the block, so every byte must actually be overwritten.
     let mut readback = eeprom_buf.map(|byte| !byte);
-    eeprom.erase().await.is_ok()
+    (!erase || eeprom.erase().await.is_ok())
         && eeprom.write(EEPROM_BASE_ADDR, &eeprom_buf).await.is_ok()
         && eeprom.read(EEPROM_BASE_ADDR, &mut readback).await.is_ok()
         && readback == eeprom_buf
@@ -214,7 +260,7 @@ pub(super) async fn run_first_boot_calib(
         return;
     }
 
-    if !store_calib(eeprom, crc, keys).await {
+    if !store_calib(eeprom, crc, keys, true).await {
         // Signal amber so the user knows calibration will repeat on the
         // next boot.
         BACKLIGHT_CH.sender().send(BacklightCmd::CalibPhase(CalibPhase::Zero)).await;
