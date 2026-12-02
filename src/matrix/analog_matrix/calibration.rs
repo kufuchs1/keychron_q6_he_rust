@@ -89,8 +89,10 @@ pub(super) fn apply_calib(keys: &mut KeyMatrix, zero_raw: &[[u16; COL]; ROW]) {
 /// [`KeyEntry::apply_boot_zero`](super::types::KeyEntry::apply_boot_zero)).
 ///
 /// Returns whether the stored calibration should be written back: as in
-/// stock, only when some stored zero changed and every sensor's average was
-/// inside the boot resting window (no key held, none out of range).
+/// stock, only when a key's resting point is stored for the first time and
+/// every sensor's average was inside the boot resting window (no key held,
+/// none out of range). Later moves of the zero only change the live
+/// calibration for this session.
 pub(super) fn apply_boot_zero(keys: &mut KeyMatrix, means: &[[u16; COL]; ROW]) -> bool {
     let mut changed = false;
     let mut all_in_window = true;

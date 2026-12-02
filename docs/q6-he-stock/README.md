@@ -127,7 +127,12 @@ python3 docs/q6-he-stock/verify.py q6_he_ansi_encoder_v1.2.1_2506191145.bin 709b
 | Rounding | round-to-nearest | round-to-nearest ✔ (was truncate) |
 | Valid raw window | 1200..=3500 | `VALID_RAW_MIN/MAX` 1200..=3500 ✔ |
 
-## 5. Zero point and auto-calibration (stock, decoded from disassembly)
+## 5. Zero point and auto-calibration
+
+Decoded from the disassembly first, then checked against Keychron's published source
+(`Keychron/qmk_firmware`, branch `2025q3`, `keyboards/keychron/common/analog_matrix/`). The source corrected two
+points: auto-calibration runs **before** the noise gate, and the power-on zero is written back only the very first
+time.
 
 Per-key auto-calibration state lives at `0x2000_33BC` (10 bytes/key). Working calibration is at `0x2000_55F8`, the
 EEPROM image at `0x2000_547C`, and the scan mode byte at `0x2000_33BA`.
@@ -135,14 +140,16 @@ EEPROM image at `0x2000_547C`, and the scan mode byte at `0x2000_33BA`.
 ### 5.1 Boot zero (scan task `0x0800_AA9C`, mode 1 set at the end of EEPROM init `0x0800_981C`)
 
 1. Wait 7 scan passes, then take the **mean of the last 8 samples** per key.
-2. If the mean is in **[2820, 3500]**: `candidate = mean − 20`. The stored zero is replaced **only if
-   |candidate − stored| > 30**. When it is replaced, full is reset to `mean − 920` (= zero − 900).
-3. If the mean is outside that window, the stored zero is kept. If it is below 2820 (key held at boot), the key is
-   flagged so auto-calibration ignores it until it rises above 2820. The pass is then not saved.
-4. If every key was in range, the new zeros are copied into the EEPROM image and saved, the image is sanitised (zero 0
-   → 3000, full 0 → zero − 900), and the scales are recomputed.
+2. If the mean is in **[2820, 3500]**: `candidate = mean − 20`. The **live** zero is replaced **only if
+   |candidate − current| > 30**. When it is replaced, the live full is reset to `mean − 920` (= zero − 900).
+3. If the mean is outside that window, the current zero is kept. If it is below 2820 (key held at boot), the key is
+   flagged so auto-calibration ignores it until it rises above 2820.
+4. The zeros are written to the EEPROM only on the very first power-on calibration (`calibrated & CALI_ZERO_TRAVEL`
+   not yet set) and only if every key was in range. After that, the power-on pass changes the live calibration for
+   the session only. On load, a stored zero below 2820 is reset to 3000 / 2100 (`calibration_validate`), and a zero
+   of 0 stands for 3000 (`update_default_travel`).
 
-### 5.2 Auto-calibration (`0x0800_907C`, called only for readings that pass the |Δraw| > 4 gate)
+### 5.2 Auto-calibration (`0x0800_907C`, `auto_caliration_check()`, called for every reading in 1200–3500)
 
 | State | Behaviour |
 |---|---|
@@ -159,8 +166,9 @@ EEPROM image at `0x2000_547C`, and the scan mode byte at `0x2000_33BA`.
 |---|---|---|
 | Boot zero estimate | mean of 8 scans − 20 | same ✔ (after 5 discarded scans) |
 | Boot zero acceptance window | [2820, 3500] | same ✔ |
-| Boot zero hysteresis | replace only if \|Δ\| > 30, then full = zero − 900 | same ✔ (zero now stored: EEPROM format v2, v1 still read) |
-| Write-back | when a zero changed and every key was in the window | same ✔ (block rewrite, no chip erase) |
+| Boot zero hysteresis | live zero replaced only if \|Δ\| > 30 from the stored one, then live full = zero − 900 | same ✔ |
+| Write-back of the boot zero | only the very first time (`calibrated & CALI_ZERO_TRAVEL == 0`), when every key was in the window | same ✔ (only keys with no stored zero) |
+| No stored zero | stands for 3000 / 2100 (`update_default_travel`) | same ✔ |
 | Key held at boot | keep stored zero; auto-cal waits for > 2820 | same ✔ (reference 3121 if nothing stored) |
 | Dead / floating sensor | readings ignored by the 1200–3500 gate | position disabled (equivalent effect) |
 | Auto-cal trigger / release / bottom jitter | ≤ 2199 / > 800 / ≤ 100 | same ✔ |
@@ -173,7 +181,8 @@ EEPROM image at `0x2000_547C`, and the scan mode byte at `0x2000_33BA`.
 | Zero step limit | none | **kept**: at most 50 down per commit |
 | `min − 15` full when close to the EEPROM copy | yes | same ✔ |
 | Auto-cal written to EEPROM | when > 15 / > 50 from the stored copy | same ✔ (store task, concurrent with scanning) |
-| Noise gate | \|Δraw\| > 4 | same ✔ (`HallCfg::noise_gate = 4`) |
+| Noise gate | \|Δraw\| > 4, applied **after** auto-calibration | same ✔ |
+| Readings outside 1200–3500 | dropped (no auto-cal, no travel) | same ✔ (were clamped) |
 
 ### 5.4 Verification under emulation
 
@@ -199,3 +208,19 @@ python3 docs/q6-he-stock/verify_autocal.py q6_he_ansi_encoder_v1.2.1_2506191145.
 
 The boot zero pass (§5.1) is covered by compile-time tests of `KeyEntry::apply_boot_zero` against the decoded rules.
 It was not emulated: the stock scan task depends on the ADC/DMA hardware state.
+
+## 6. Remaining differences (from Keychron's source, not changed)
+
+| Area | Stock (`2025q3` source) | This repo |
+|---|---|---|
+| Default key behaviour | profile 1: **regular** mode, actuation **2.0 mm**, release below 1.7 mm (or at 0); profiles 2–3: rapid trigger | rapid trigger always, actuation 1.0 mm |
+| RT sensitivity defaults | 0.4 mm press and release | 0.5 mm press, 0.3 mm release |
+| RT near the bottom | RT release disabled while travel ≥ 38 × 6 − release sensitivity (`BOTTOM_DEAD_ZONE`) | no bottom dead zone |
+| RT release floor | `travel ≤ act − 0.3 mm` | `travel < act − 0.3 mm` (off by one unit) |
+| RT above full travel | travel > 240 ignored while RT-pressed; travel clamps at 245 | travel clamps at 240 |
+| Bounce re-check | a column whose pressed set changed is re-read up to 2 more times; the change is dropped if the reads disagree (`ANALOG_DEBOUCE_TIME 3`) | none |
+| Column settle | 40 µs after selecting a column | executor yield, pipelined DMA |
+| Advanced modes | DKS (4-stage keys), gamepad/XInput/joystick, toggle, SOCD (snap tap) | none |
+| Profiles | 3, switchable, configured via Keychron Launcher (raw HID) | one fixed config |
+| Backlight | RGB matrix with animations; SNLED SPI at 84 MHz / 16 = 5.25 MHz, current tune 0x28 | white backlight + indicators, SPI 3.5 MHz |
+| Other | NKRO, USB report-rate setting, factory test, wireless code paths | NKRO with boot fallback |

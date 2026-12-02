@@ -4,7 +4,8 @@ auto-calibration (0x0800907C) running under Unicorn.
 usage: python3 verify_autocal.py <stock q6_he_ansi_encoder_v1.2.1.bin> [n_streams]
 
 Random typing streams (full presses, partial presses, re-presses during the release,
-slow releases, resting drift) are gated like stock (|Δraw| > 4) and fed to both. The
+slow releases, resting drift) are fed to both as every in-window reading, since
+stock runs auto-calibration before its noise gate. The
 live calibration (zero, full), the stored (EEPROM) calibration and the confidence are
 compared. The stored calibration starts either equal to the live one or far from it,
 so both commit paths are exercised: write-back, and stock's "min - 15" full.
@@ -107,8 +108,7 @@ N = int(sys.argv[2]) if len(sys.argv) > 2 else 3000
 rng = random.Random(11)
 cases, lines = [], []
 for _ in range(N):
-    zero, ev = stream(rng)
-    ev = gated(ev)
+    zero, ev = stream(rng)            # every in-window reading: stock runs auto-cal before the noise gate
     full = zero - 900
     eep = (zero, full) if rng.random() < 0.5 else (zero - rng.randint(0, 60), full + rng.randint(-80, 80))
     reset_key(0, 0, zero, full, eep=eep)

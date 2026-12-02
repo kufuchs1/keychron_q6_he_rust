@@ -93,11 +93,9 @@ fn process_column(keys: &mut KeyMatrix, readings: &[u16; ROW], col: usize, tunin
     // presence check per column instead of one per key); hoist keys[col]
     // out of the inner loop.
     let Some(key_col) = keys.get_mut(col) else { return transitions };
-    // Timestamp for the auto-calibrator's ~1 s release-time bound, computed
-    // lazily on the first reading that passes the noise gate: in the steady
-    // idle state every reading is gated, so the scan loop pays for no timer
-    // reads at all. One value per column is plenty; the whole column
-    // processes in microseconds.
+    // Timestamp for the auto-calibrator's ~1 s release-time bound, read once
+    // per column on its first valid reading. One value per column is plenty;
+    // the whole column processes in microseconds.
     let mut now: Option<u32> = None;
     for (row_u8, raw_reading) in valid_readings(col, readings) {
         let row = usize::from(row_u8);
@@ -124,19 +122,20 @@ fn process_column(keys: &mut KeyMatrix, readings: &[u16; ROW], col: usize, tunin
 /// Feed one raw reading through a key's pipeline and return its press
 /// transition, if any.
 ///
-/// The raw value is clamped to the LUT domain and noise-gated against the
-/// last accepted reading; readings that pass advance the auto-calibrator
-/// (before the travel computation, so a refined calibration applies
-/// immediately), recompute travel, and run the rapid-trigger state machine.
-/// `now` caches the coarse timestamp across the keys of one column.
+/// Same order as the stock firmware's `update_raw_value`: a reading outside
+/// the valid raw window is dropped entirely; every reading inside it advances
+/// the auto-calibrator (which needs the ungated resting readings); only then
+/// is it noise-gated against the last accepted reading, and readings that
+/// pass recompute travel and run the rapid-trigger state machine. `now`
+/// caches the coarse timestamp across the keys of one column.
 #[inline]
 #[optimize(speed)]
-#[expect(
-    clippy::missing_const_for_fn,
-    reason = "false positive: `coarse_ms_now` is not const, so `get_or_insert_with` cannot be const-evaluated"
-)]
-fn step_key(entry: &mut KeyEntry, raw_reading: u16, tuning: RtTuning, now: &mut Option<u32>) -> Option<bool> {
-    let raw = raw_reading.clamp(VALID_RAW_MIN, VALID_RAW_MAX);
+fn step_key(entry: &mut KeyEntry, raw: u16, tuning: RtTuning, now: &mut Option<u32>) -> Option<bool> {
+    if unlikely(!(VALID_RAW_MIN..=VALID_RAW_MAX).contains(&raw)) {
+        return None;
+    }
+
+    entry.auto_calib_step(raw, *now.get_or_insert_with(coarse_ms_now));
 
     // Skip if the reading has not changed beyond the noise gate.
     if likely(entry.last_raw.abs_diff(raw) <= tuning.noise_gate) {
@@ -145,10 +144,8 @@ fn step_key(entry: &mut KeyEntry, raw_reading: u16, tuning: RtTuning, now: &mut 
 
     // Record the raw value now so that repeated identical readings are
     // filtered by the noise gate even when travel_from later returns None
-    // (uncalibrated or out-of-range position).
+    // (uncalibrated position).
     entry.last_raw = raw;
-
-    entry.auto_calib_step(raw, *now.get_or_insert_with(coarse_ms_now));
 
     let Some(new_travel) = entry.travel_from(raw) else { return None };
 

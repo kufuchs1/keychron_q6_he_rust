@@ -153,6 +153,10 @@ pub const CALIB_ZERO_TOLERANCE: u16 = 500;
 /// Default full-range calibration delta used when no better value is available.
 pub const DEFAULT_FULL_RANGE: u16 = 900;
 
+/// Resting reading assumed for a key with no stored resting point (stock:
+/// `DEFAULT_ZERO_TRAVEL_VALUE`, 3000).
+pub const DEFAULT_ZERO_TRAVEL: u16 = 3000;
+
 /// Expected travel distance in fine travel units
 /// ([`FULL_TRAVEL_UNIT`] × [`TRAVEL_SCALE`]); represents 4.0 mm.
 pub const FULL_TRAVEL_FINE: u8 = FULL_TRAVEL_UNIT.saturating_mul(TRAVEL_SCALE);
@@ -568,36 +572,45 @@ const _: () = {
         "a held key must arm once it rises above BOOT_ZERO_MIN"
     );
 
-    // --- Boot resting point
-    // --------------------------------------------------- Stock window [2820,
-    // 3500], dead zone 20, hysteresis 30 against the stored zero; a replaced
-    // zero resets the full to zero - 900.
+    // --- Boot resting point ---
+    // Stock window [2820, 3500], dead zone 20, hysteresis 30 against the
+    // stored zero; a moved zero resets the live full to zero - 900 and leaves
+    // the stored calibration alone.
     let mut boot = fresh_entry();
     boot.entry_zero = 3100;
     boot.entry_full = 2150;
-    assert!(!boot.apply_boot_zero(3140), "a resting point within the hysteresis must keep the stored zero");
-    assert!(boot.calib_zero == 3100 && boot.calib_full == 2150, "the stored calibration must be applied");
-    assert!(boot.apply_boot_zero(3160), "a resting point outside the hysteresis must replace the stored zero");
-    assert!(boot.entry_zero == 3140 && boot.calib_zero == 3140, "the new zero must be the average minus 20");
-    assert!(boot.entry_full == 3140_u16.saturating_sub(DEFAULT_FULL_RANGE), "a replaced zero must reset the full");
+    assert!(!boot.apply_boot_zero(3140), "a stored zero must not be written back");
+    assert!(boot.calib_zero == 3100 && boot.calib_full == 2150, "within the hysteresis the stored values apply");
+    assert!(!boot.apply_boot_zero(3160), "a moved zero must not be written back either");
+    assert!(boot.calib_zero == 3140, "a moved zero must become the live zero (average minus 20)");
+    assert!(boot.calib_full == 3140_u16.saturating_sub(DEFAULT_FULL_RANGE), "a moved zero must reset the live full");
+    assert!(boot.entry_zero == 3100 && boot.entry_full == 2150, "the stored calibration must stay untouched");
 
-    // No stored zero (first-boot calibration could not measure it cleanly):
-    // take the measurement, keep the full.
+    // No stored zero: measured against the stock default 3000; stored once.
     let mut unmeasured = fresh_entry();
     unmeasured.entry_full = 2100;
-    assert!(unmeasured.apply_boot_zero(3141), "a key without a stored zero must store the measurement");
-    assert!(unmeasured.entry_zero == 3121 && unmeasured.entry_full == 2100, "a missing zero must keep the stored full");
+    assert!(unmeasured.apply_boot_zero(3041), "a key without a stored zero must store it");
+    assert!(unmeasured.entry_zero == 3000 && unmeasured.calib_zero == 3000, "within the hysteresis the default stays");
+    assert!(unmeasured.calib_full == 2100, "within the hysteresis of the default the stored full applies");
 
-    // Held through the boot pass: keep the stored zero, flag the key.
+    // Held through the boot pass: keep the stored calibration, flag the key.
     let mut held_at_boot = fresh_entry();
     held_at_boot.entry_zero = 3110;
-    assert!(!held_at_boot.apply_boot_zero(2500), "a held key must not change the stored zero");
+    assert!(!held_at_boot.apply_boot_zero(2500), "a held key must not store anything");
     assert!(held_at_boot.calib_zero == 3110 && held_at_boot.ac_held, "a held key keeps its zero and is flagged");
 
     // Above the window but plausible: keep the stored zero.
     let mut high = fresh_entry();
     high.entry_zero = 3400;
     assert!(!high.apply_boot_zero(3560) && high.calib_zero == 3400, "above the window the stored zero stays");
+
+    // A stored zero below the window stands for the stock default.
+    let mut low_stored = fresh_entry();
+    low_stored.entry_zero = 2700;
+    assert!(
+        !low_stored.apply_boot_zero(2000) && low_stored.calib_zero == DEFAULT_ZERO_TRAVEL,
+        "a stored zero below the window must fall back to the stock default"
+    );
 
     // Dead or missing sensors stay disabled.
     let mut dead_boot = fresh_entry();
@@ -869,44 +882,59 @@ pub struct KeyEntry {
 }
 
 impl KeyEntry {
-    /// Apply the boot zero pass to this key the way the stock firmware does,
-    /// given the average `mean` of [`BOOT_ZERO_SAMPLES`] scans. Returns whether
-    /// the stored calibration changed and should be written back.
+    /// Apply the power-on zero pass to this key the way the stock firmware
+    /// does (`calibrate()` in `CALIB_ZERO_TRAVEL_POWER_ON`), given the average
+    /// `mean` of [`BOOT_ZERO_SAMPLES`] scans. Returns whether the key's resting
+    /// point was stored for the first time and should be written back.
+    ///
+    /// The stored calibration is the baseline. No stored zero stands for
+    /// [`DEFAULT_ZERO_TRAVEL`], and a stored zero below [`BOOT_ZERO_MIN`] for
+    /// [`DEFAULT_ZERO_TRAVEL`] with the default range, like stock's
+    /// `update_default_travel` and `calibration_validate`.
     ///
     /// - `mean` inside `[BOOT_ZERO_MIN, BOOT_ZERO_MAX]`: the candidate is the
-    ///   mean minus [`ZERO_TRAVEL_DEAD_ZONE`]. It replaces the stored zero only
-    ///   if it differs by more than [`BOOT_ZERO_HYSTERESIS`], and then the
-    ///   stored full is reset to `zero - DEFAULT_FULL_RANGE`. Without a stored
-    ///   zero the candidate is stored and the full kept.
-    /// - Below [`BOOT_ZERO_MIN`] (key held down): the stored zero is kept and
-    ///   the key is flagged so the auto-calibrator waits for its release.
-    /// - Above [`BOOT_ZERO_MAX`]: the stored zero is kept.
+    ///   mean minus [`ZERO_TRAVEL_DEAD_ZONE`]. If it differs from the baseline
+    ///   zero by more than [`BOOT_ZERO_HYSTERESIS`], it becomes the live zero
+    ///   and the live full is reset to `zero - DEFAULT_FULL_RANGE`; the stored
+    ///   calibration is left alone. Only a key that had no stored zero gets the
+    ///   live zero stored (stock saves the zeros only on the very first
+    ///   power-on calibration).
+    /// - Below [`BOOT_ZERO_MIN`] (key held down): the baseline is used and the
+    ///   key is flagged so the auto-calibrator waits for its release.
+    /// - Above [`BOOT_ZERO_MAX`]: the baseline is used.
     ///
-    /// Without a stored zero, [`REF_ZERO_TRAVEL`] stands in. A reading below
-    /// the travel range or implausibly far above the reference (a dead or
-    /// missing sensor) disables the position, as before.
+    /// A reading below the travel range or implausibly far above the
+    /// reference (a dead or missing sensor) disables the position.
     pub const fn apply_boot_zero(&mut self, mean: u16) -> bool {
         if mean < VALID_RAW_MIN || !zero_plausible(mean) && mean > REF_ZERO_TRAVEL {
             self.apply_zero(mean);
             return false;
         }
+        let default_full = DEFAULT_ZERO_TRAVEL.saturating_sub(DEFAULT_FULL_RANGE);
+        let (base_zero, base_full) = if self.entry_zero == 0 {
+            (DEFAULT_ZERO_TRAVEL, if self.entry_full == 0 { default_full } else { self.entry_full })
+        } else if self.entry_zero < BOOT_ZERO_MIN {
+            (DEFAULT_ZERO_TRAVEL, default_full)
+        } else {
+            (self.entry_zero, self.entry_full)
+        };
         if mean >= BOOT_ZERO_MIN && mean <= BOOT_ZERO_MAX {
             let candidate = mean.saturating_sub(ZERO_TRAVEL_DEAD_ZONE);
-            let changed = self.entry_zero == 0 || self.entry_zero.abs_diff(candidate) > BOOT_ZERO_HYSTERESIS;
-            if changed {
-                if self.entry_zero != 0 {
-                    self.entry_full = candidate.saturating_sub(DEFAULT_FULL_RANGE);
-                }
-                self.entry_zero = candidate;
+            if candidate.abs_diff(base_zero) > BOOT_ZERO_HYSTERESIS {
+                self.apply_calib(candidate, candidate.saturating_sub(DEFAULT_FULL_RANGE));
+            } else {
+                self.apply_stored(base_zero, base_full);
             }
-            self.apply_zero(self.entry_zero);
-            return changed;
+            let first = self.entry_zero == 0;
+            if first {
+                self.entry_zero = self.calib_zero;
+            }
+            return first;
         }
         if mean < BOOT_ZERO_MIN {
             self.ac_held = true;
         }
-        let stored = if self.entry_zero == 0 { REF_ZERO_TRAVEL } else { self.entry_zero };
-        self.apply_zero(stored);
+        self.apply_stored(base_zero, base_full);
         false
     }
 
@@ -935,6 +963,18 @@ impl KeyEntry {
         };
         self.calib_zero = zero;
         self.calib_full = full;
+    }
+
+    /// Apply a stored calibration (`zero`, `full`), replacing a full that
+    /// leaves less than [`MIN_USEFUL_FULL_RANGE`] below the zero with the
+    /// default range, as [`KeyEntry::apply_zero`] does.
+    const fn apply_stored(&mut self, zero: u16, full: u16) {
+        let usable_full = if full.saturating_add(MIN_USEFUL_FULL_RANGE) > zero {
+            zero.saturating_sub(DEFAULT_FULL_RANGE).max(VALID_RAW_MIN)
+        } else {
+            full
+        };
+        self.apply_calib(zero, usable_full);
     }
 
     /// Recompute calibration from a freshly measured `zero`-travel reading
