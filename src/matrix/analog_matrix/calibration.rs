@@ -10,7 +10,7 @@
 use super::{KeyMatrix, scan_pass};
 use crate::{
     backlight::processor::{BACKLIGHT_CH, BacklightCmd, CalibPhase},
-    eeprom::Ft24c64,
+    eeprom::{Ft24c64, PAGE_SIZE},
     layout::{COL, MATRIX_TO_LED, ROW, VALID_ROWS_BY_COL, valid_readings},
     matrix::{
         analog_matrix::types::{
@@ -28,7 +28,7 @@ use crate::{
             resting_zero,
             zero_plausible,
         },
-        calib_store::{self, CALIB_BUF_LEN, SLOT_ADDRS, Slots},
+        calib_store::{self, ALL_PAGES, BLOCK_PAGES, CALIB_BUF_LEN, SLOT_ADDRS, SlotImages, Slots},
         hc164_cols::Hc164Cols,
     },
 };
@@ -52,6 +52,8 @@ pub(super) struct Storage<'borrow, 'peripherals> {
     pub crc:    &'borrow mut Crc<'peripherals>,
     /// The EEPROM holding both slots.
     pub eeprom: &'borrow mut Ft24c64<'peripherals, Master>,
+    /// What each slot is known to hold.
+    pub images: &'borrow mut SlotImages,
     /// Which slot holds the current calibration.
     pub slots:  &'borrow mut Slots,
 }
@@ -145,30 +147,28 @@ pub(super) async fn measure_zero_raw(
 /// firmware does, concurrently with the scan loop so the I2C transfers never
 /// stall scanning.
 ///
-/// `block` must hold the serialized calibration of the current session. Each
-/// update patches its key's entry, and the whole block is written with the
-/// next sequence number to the slot that does not hold the current
-/// calibration (see [`Slots`]), so a power loss mid-write leaves the previous
-/// block intact. A failed write is retried with the next update.
+/// `block` must hold the serialized calibration of the current session. Every
+/// queued update patches its key's entry (updates that arrive during a write
+/// are coalesced into the next one), and the block is written with the next
+/// sequence number to the slot that does not hold the current calibration
+/// (see [`Slots`] and [`write_slot`]), so a power loss mid-write leaves the
+/// previous block intact. A failed write is retried with the next update.
 /// Nothing is written while no valid calibration is stored.
-pub(super) async fn run_calib_store(
-    eeprom: &mut Ft24c64<'_, Master>,
-    crc: &mut Crc<'_>,
-    block: &mut [u8; CALIB_BUF_LEN],
-    slots: &mut Slots,
-) -> ! {
+pub(super) async fn run_calib_store(storage: &mut Storage<'_, '_>, block: &mut [u8; CALIB_BUF_LEN]) -> ! {
     loop {
-        let update = CALIB_UPDATES.receive().await;
+        let first = CALIB_UPDATES.receive().await;
+        let mut patched = calib_store::set_entry(block, first.index, first.zero, first.full);
+        while let Ok(update) = CALIB_UPDATES.try_receive() {
+            patched |= calib_store::set_entry(block, update.index, update.zero, update.full);
+        }
         // A session running on defaults (no slot could be read and the
         // first-boot calibration stored nothing) must not write: either slot
         // may still hold a good calibration that was only unreadable.
-        if slots.has_current() && calib_store::set_entry(block, update.index, update.zero, update.full) {
-            let (slot, seq) = slots.next();
-            calib_store::seal(block, seq, crc);
-            if let Some(&addr) = SLOT_ADDRS.get(slot)
-                && eeprom.write(addr, block).await.is_ok()
-            {
-                slots.commit(slot, seq);
+        if patched && storage.slots.has_current() {
+            let (slot, seq) = storage.slots.next();
+            calib_store::seal(block, seq, storage.crc);
+            if write_slot(storage.eeprom, storage.images, slot, block).await {
+                storage.slots.commit(slot, seq);
             }
         }
     }
@@ -185,24 +185,82 @@ pub(super) async fn run_calib_store(
 pub(super) async fn store_calib(storage: &mut Storage<'_, '_>, keys: &KeyMatrix, erase: bool) -> bool {
     if erase {
         *storage.slots = Slots::NONE;
+        storage.images.forget(0);
+        storage.images.forget(1);
     }
     let (slot, seq) = storage.slots.next();
-    let Some(&addr) = SLOT_ADDRS.get(slot) else { return false };
     let mut eeprom_buf = [0_u8; CALIB_BUF_LEN];
     calib_store::serialize(keys, seq, &mut eeprom_buf, storage.crc);
-    // Verify by reading back into a separate buffer and comparing it byte
-    // for byte with what was written, so the check cannot pass on bytes the
-    // read never delivered. The read-back buffer starts as the bitwise
-    // inverse of the block, so every byte must actually be overwritten.
-    let mut readback = eeprom_buf.map(|byte| !byte);
     let verified = (!erase || storage.eeprom.erase().await.is_ok())
-        && storage.eeprom.write(addr, &eeprom_buf).await.is_ok()
-        && storage.eeprom.read(addr, &mut readback).await.is_ok()
-        && readback == eeprom_buf;
+        && write_slot(storage.eeprom, storage.images, slot, &eeprom_buf).await;
     if verified {
         storage.slots.commit(slot, seq);
     }
     verified
+}
+
+/// Verify that `slot` holds `block` by reading it back into the slot's image,
+/// which becomes known on a match.
+async fn verify_slot(
+    eeprom: &mut Ft24c64<'_, Master>,
+    images: &mut SlotImages,
+    slot: usize,
+    block: &[u8; CALIB_BUF_LEN],
+) -> bool {
+    let Some(&addr) = SLOT_ADDRS.get(slot) else { return false };
+    let Some(readback) = images.readback_buf(slot, block) else { return false };
+    eeprom.read(addr, readback).await.is_ok() && images.confirm(slot, block)
+}
+
+/// Write the pages of `block` selected by `pages` (bit `i` for bytes `32 i ..`)
+/// to `slot`, each run of consecutive pages in one write.
+async fn write_pages(eeprom: &mut Ft24c64<'_, Master>, slot: usize, block: &[u8; CALIB_BUF_LEN], pages: u32) -> bool {
+    let Some(&addr) = SLOT_ADDRS.get(slot) else { return false };
+    let mut page = 0_usize;
+    while page < BLOCK_PAGES {
+        let selected =
+            |index: usize| u32::try_from(index).is_ok_and(|bit| pages.checked_shr(bit).unwrap_or(0) & 1 != 0);
+        if !selected(page) {
+            page = page.saturating_add(1);
+            continue;
+        }
+        let mut end = page.saturating_add(1);
+        while end < BLOCK_PAGES && selected(end) {
+            end = end.saturating_add(1);
+        }
+        let start = page.saturating_mul(PAGE_SIZE);
+        let stop = end.saturating_mul(PAGE_SIZE).min(CALIB_BUF_LEN);
+        let (Some(chunk), Ok(offset)) = (block.get(start..stop), u16::try_from(start)) else { return false };
+        if eeprom.write(addr.saturating_add(offset), chunk).await.is_err() {
+            return false;
+        }
+        page = end;
+    }
+    true
+}
+
+/// Write `block` to `slot` and verify it by reading it back. Returns whether
+/// the slot now holds `block`.
+///
+/// Only the pages that differ from what the slot is known to hold are written
+/// ([`SlotImages::dirty_pages`]; every page when its content is unknown). The
+/// slot is not the current one, so a torn write only invalidates it. If the
+/// read-back does not match after a partial write, the whole block is written
+/// and verified once more.
+async fn write_slot(
+    eeprom: &mut Ft24c64<'_, Master>,
+    images: &mut SlotImages,
+    slot: usize,
+    block: &[u8; CALIB_BUF_LEN],
+) -> bool {
+    let pages = images.dirty_pages(slot, block);
+    images.forget(slot);
+    if write_pages(eeprom, slot, block, pages).await && verify_slot(eeprom, images, slot, block).await {
+        return true;
+    }
+    pages != ALL_PAGES
+        && write_pages(eeprom, slot, block, ALL_PAGES).await
+        && verify_slot(eeprom, images, slot, block).await
 }
 
 /// Count sensor positions that both have a physical hall element and a

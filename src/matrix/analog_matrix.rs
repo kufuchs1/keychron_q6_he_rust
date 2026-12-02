@@ -17,7 +17,7 @@ use crate::{
     layout::{COL, ROW},
     matrix::{
         analog_matrix::types::KeyEntry,
-        calib_store::{self, CALIB_BUF_LEN, SLOT_ADDRS, Slots, try_deserialize},
+        calib_store::{self, CALIB_BUF_LEN, SLOT_ADDRS, SlotImages, Slots, try_deserialize},
         hc164_cols::Hc164Cols,
     },
     usb_state::USB_ACTIVE,
@@ -177,7 +177,9 @@ impl AnalogHallMatrix {
     /// Calibrate (from EEPROM or with the guided first-boot flow), then scan
     /// forever.
     pub async fn run(&mut self) -> ! {
-        let mut slot_bufs = [[0_u8; CALIB_BUF_LEN]; 2];
+        // What each slot holds, read into here at boot and kept up to date by
+        // every verified write, so rewrites only send the changed pages.
+        let mut images = SlotImages::UNKNOWN;
 
         // Read both calibration slots and load the newer valid one; a slot
         // with a torn write (power lost mid-write) fails its CRC and is
@@ -191,7 +193,8 @@ impl AnalogHallMatrix {
         for &(polled, wait) in &BOOT_READS {
             Timer::after(wait).await;
             let mut seqs = [None; 2];
-            for ((seq, slot_buf), &addr) in seqs.iter_mut().zip(slot_bufs.iter_mut()).zip(SLOT_ADDRS.iter()) {
+            for (slot, (seq, &addr)) in seqs.iter_mut().zip(SLOT_ADDRS.iter()).enumerate() {
+                let Some(slot_buf) = images.buf_mut(slot) else { continue };
                 let read = if polled {
                     self.eeprom.read_blocking(addr, slot_buf).await
                 } else {
@@ -202,9 +205,10 @@ impl AnalogHallMatrix {
                 }
             }
             if let Some((slot, seq)) = calib_store::pick_slot(seqs)
-                && let Some(slot_buf) = slot_bufs.get(slot)
+                && let Some(slot_buf) = images.buf_mut(slot)
                 && try_deserialize(slot_buf, &mut self.keys, &mut self.crc)
             {
+                images.mark_known(slot);
                 slots = Slots::loaded(slot, seq);
                 loaded = true;
                 break;
@@ -227,8 +231,12 @@ impl AnalogHallMatrix {
                 if calibration::apply_boot_zero(&mut self.keys, &means) {
                     // A failed write is retried on the next boot, which
                     // measures the same change again.
-                    let mut storage =
-                        calibration::Storage { crc: &mut self.crc, eeprom: &mut self.eeprom, slots: &mut slots };
+                    let mut storage = calibration::Storage {
+                        crc:    &mut self.crc,
+                        eeprom: &mut self.eeprom,
+                        images: &mut images,
+                        slots:  &mut slots,
+                    };
                     let _stored = calibration::store_calib(&mut storage, &self.keys, false).await;
                 }
             } else {
@@ -238,7 +246,12 @@ impl AnalogHallMatrix {
                     &mut buf,
                     self.cfg,
                     &mut self.keys,
-                    &mut calibration::Storage { crc: &mut self.crc, eeprom: &mut self.eeprom, slots: &mut slots },
+                    &mut calibration::Storage {
+                        crc:    &mut self.crc,
+                        eeprom: &mut self.eeprom,
+                        images: &mut images,
+                        slots:  &mut slots,
+                    },
                 )
                 .await;
             }
@@ -262,7 +275,13 @@ impl AnalogHallMatrix {
             &mut usb,
             self.cfg,
         );
-        let store = calibration::run_calib_store(&mut self.eeprom, &mut self.crc, &mut block, &mut slots);
+        let mut storage = calibration::Storage {
+            crc:    &mut self.crc,
+            eeprom: &mut self.eeprom,
+            images: &mut images,
+            slots:  &mut slots,
+        };
+        let store = calibration::run_calib_store(&mut storage, &mut block);
         match select(scan, store).await {
             Either::First(never) | Either::Second(never) => never,
         }

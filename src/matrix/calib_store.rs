@@ -9,13 +9,22 @@
 //! update that was being written.
 
 use crate::{
-    eeprom::EEPROM_SIZE,
+    eeprom::{EEPROM_SIZE, PAGE_SIZE},
     layout::{COL, ROW},
     matrix::analog_matrix::KeyMatrix,
 };
 use core::mem::size_of;
 use embassy_stm32::crc::Crc;
 
+/// Every page of a block, as a [`SlotImages::dirty_pages`] mask.
+pub const ALL_PAGES: u32 = u32::MAX.checked_shr(u32::BITS.saturating_sub(BLOCK_PAGES_U32)).unwrap_or(u32::MAX);
+/// Number of EEPROM pages a block spans (slots are page-aligned).
+pub const BLOCK_PAGES: usize = CALIB_BUF_LEN.div_ceil(PAGE_SIZE);
+/// [`BLOCK_PAGES`] as a `u32` for mask arithmetic.
+const BLOCK_PAGES_U32: u32 = match u32::try_from(BLOCK_PAGES) {
+    Ok(pages) => pages,
+    Err(_) => u32::BITS,
+};
 /// Pre-computed buffer length for the HE matrix (current format).
 pub const CALIB_BUF_LEN: usize = total_len(HEADER_LEN, ENTRY_LEN);
 /// Byte length of the trailing CRC field.
@@ -71,7 +80,109 @@ const _: () = {
     slots = Slots::loaded(0, 0);
     assert!(slots.has_current(), "a loaded slot is the current calibration");
     assert!(matches!(slots.next(), (1, 1)), "a block loaded from A must be kept as the fallback");
+    // Page bookkeeping for partial rewrites.
+    assert!(BLOCK_PAGES_U32 <= u32::BITS, "the page mask must cover the block");
+    assert!(
+        usize::from(slot_a).is_multiple_of(PAGE_SIZE) && usize::from(slot_b).is_multiple_of(PAGE_SIZE),
+        "slots must be page-aligned"
+    );
+    assert!(ALL_PAGES == 0x1_FFFF, "all 17 pages of the block");
+    let block = [0x5A_u8; CALIB_BUF_LEN];
+    let mut images = SlotImages::UNKNOWN;
+    images.bytes = [block, block];
+    assert!(images.dirty_pages(0, &block) == ALL_PAGES, "an unknown slot must be rewritten in full");
+    images.mark_known(0);
+    images.mark_known(1);
+    assert!(images.dirty_pages(0, &block) == 0, "an identical known slot needs no page");
+    let mut changed = block;
+    if let Some(byte) = changed.get_mut(PAGE_SIZE.saturating_mul(3).saturating_add(5)) {
+        *byte = 0;
+    }
+    if let Some(byte) = changed.last_mut() {
+        *byte = 0;
+    }
+    assert!(images.dirty_pages(1, &changed) == 0x1_0008, "only the pages with changed bytes");
+    images.forget(1);
+    assert!(images.dirty_pages(1, &changed) == ALL_PAGES, "a forgotten slot must be rewritten in full");
 };
+
+/// What each slot is known to hold, so a rewrite only sends the pages that
+/// changed.
+///
+/// A slot is known after it was loaded at boot (its CRC validated what was
+/// read) or after a write was verified by reading it back. Anything else (a
+/// slot that failed to validate, a write in progress or one that failed) is
+/// unknown and gets every page rewritten.
+pub struct SlotImages {
+    /// The last known content of each slot.
+    bytes: [[u8; CALIB_BUF_LEN]; 2],
+    /// Whether `bytes` is the slot's actual content.
+    known: [bool; 2],
+}
+
+impl SlotImages {
+    /// Nothing known about either slot.
+    pub const UNKNOWN: Self = Self { bytes: [[0; CALIB_BUF_LEN]; 2], known: [false, false] };
+
+    /// Forget `slot` and return its buffer, to read the slot into.
+    pub const fn buf_mut(&mut self, slot: usize) -> Option<&mut [u8; CALIB_BUF_LEN]> {
+        self.forget(slot);
+        self.bytes.get_mut(slot)
+    }
+
+    /// Record that the slot's buffer holds what was read back, if it equals
+    /// `block`. Returns whether it does.
+    pub fn confirm(&mut self, slot: usize, block: &[u8; CALIB_BUF_LEN]) -> bool {
+        let matches = self.bytes.get(slot).is_some_and(|bytes| bytes == block);
+        if let Some(known) = self.known.get_mut(slot) {
+            *known = matches;
+        }
+        matches
+    }
+
+    /// The pages of `block` (bit `i` for bytes `32 i ..`) that differ from the
+    /// known content of `slot`; [`ALL_PAGES`] when it is unknown.
+    #[must_use = "returns the pages to write without side effects"]
+    pub const fn dirty_pages(&self, slot: usize, block: &[u8; CALIB_BUF_LEN]) -> u32 {
+        let (Some(&true), Some(old)) = (self.known.get(slot), self.bytes.get(slot)) else { return ALL_PAGES };
+        let mut mask = 0_u32;
+        let mut index = 0_usize;
+        while index < CALIB_BUF_LEN {
+            if let (Some(before), Some(after)) = (old.get(index), block.get(index))
+                && *before != *after
+            {
+                let page = u32::try_from(index.checked_div(PAGE_SIZE).unwrap_or(0)).unwrap_or(0);
+                mask |= 1_u32.checked_shl(page).unwrap_or(0);
+            }
+            index = index.saturating_add(1);
+        }
+        mask
+    }
+
+    /// Mark `slot` as holding unknown content.
+    pub const fn forget(&mut self, slot: usize) {
+        if let Some(known) = self.known.get_mut(slot) {
+            *known = false;
+        }
+    }
+
+    /// Mark `slot` as holding exactly its buffer (the CRC-valid block loaded
+    /// from it at boot).
+    pub const fn mark_known(&mut self, slot: usize) {
+        if let Some(known) = self.known.get_mut(slot) {
+            *known = true;
+        }
+    }
+
+    /// Forget `slot` and return its buffer for reading the slot back, filled
+    /// with the bitwise inverse of `block` so a read that delivers no data
+    /// cannot pass [`SlotImages::confirm`].
+    pub fn readback_buf(&mut self, slot: usize, block: &[u8; CALIB_BUF_LEN]) -> Option<&mut [u8; CALIB_BUF_LEN]> {
+        let Some(buf) = self.buf_mut(slot) else { return None };
+        *buf = block.map(|byte| !byte);
+        Some(buf)
+    }
+}
 
 /// Which slot holds the current calibration and its sequence number.
 #[derive(Clone, Copy)]

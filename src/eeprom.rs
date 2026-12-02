@@ -43,7 +43,7 @@ const DEVICE_ADDR: u8 = 0x51;
 /// driver can bounds-check their block layouts at compile time.
 pub const EEPROM_SIZE: usize = 8192;
 /// Page write size in bytes per the FT24C64 datasheet.
-const PAGE_SIZE: usize = 32;
+pub const PAGE_SIZE: usize = 32;
 /// Number of successive I²C acknowledgement polls during page writes.
 const READY_POLL_ATTEMPTS: u8 = 255;
 /// Time after a page write before the first acknowledgement poll.
