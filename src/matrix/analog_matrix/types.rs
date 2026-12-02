@@ -250,8 +250,8 @@ const _: () = {
     /// Agreement with the stock firmware: `(zero, full, raw, stock travel)`
     /// cases produced by running Keychron's stock Q6 HE v1.2.1 travel code
     /// (0x08008C4C / 0x08009CC0) under emulation, across the whole plausible
-    /// resting window and at 15/50/85 % of the stroke. The LUT reconstruction may differ from the stock f32
-    /// polynomial by at most one fine unit (1/60 mm).
+    /// resting window and at 15/50/85 % of the stroke. The LUT reconstruction
+    /// may differ from the stock f32 polynomial by at most one fine unit.
     const STOCK_TRAVEL: [(u16, u16, u16, u8); 21] = [
         (2650, 1750, 2515, 69),
         (2650, 1750, 2200, 171),
