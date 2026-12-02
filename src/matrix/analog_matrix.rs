@@ -115,8 +115,9 @@ impl AdcPart {
 /// On first boot (or after EEPROM corruption) the firmware performs a guided
 /// two-phase calibration:
 ///
-/// 1. **Zero-travel pass** - all keys fully released; the firmware averages
-///    `BOOT_ZERO_SAMPLES` scans per key. Backlight signals amber.
+/// 1. **Zero-travel pass** - all keys fully released; the firmware estimates
+///    each key's resting point from `HallCfg::calib_passes` scans. Backlight
+///    signals amber.
 /// 2. **Full-travel pass** - user presses every key to the bottom within
 ///    `HallCfg::full_calib_duration`; each key must be held for
 ///    [`types::CALIB_HOLD_DURATION_MS`] before it is accepted and its LED turns
@@ -221,7 +222,8 @@ impl AnalogHallMatrix {
                 // the stored zero is only replaced when it moved by more than
                 // the hysteresis, and the change is written back when every
                 // key was cleanly at rest.
-                let means = calibration::measure_zero_raw(&mut self.cols, &mut seq, &mut buf).await;
+                let means =
+                    calibration::measure_zero_raw(&mut self.cols, &mut seq, &mut buf, self.cfg.calib_passes).await;
                 if calibration::apply_boot_zero(&mut self.keys, &means) {
                     // A failed write is retried on the next boot, which
                     // measures the same change again.

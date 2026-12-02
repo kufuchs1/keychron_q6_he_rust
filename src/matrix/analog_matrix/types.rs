@@ -231,8 +231,9 @@ pub const BOOT_ZERO_MAX: u16 = 3500;
 /// differs from it by more than this (stock: 30).
 pub const BOOT_ZERO_HYSTERESIS: u16 = 30;
 
-/// Full-matrix scans averaged into each key's boot resting reading (stock: 8).
-pub const BOOT_ZERO_SAMPLES: u16 = 8;
+/// Samples per block of the boot resting-point estimate; see
+/// [`ZeroEstimator`].
+pub const ZERO_BLOCK_SAMPLES: u16 = 32;
 
 /// Compile-time regression tests for the pure per-key logic: the calibration
 /// derivations, the rapid-trigger state machine, and the auto-calibration
@@ -316,6 +317,15 @@ const _: () = {
         (3600, 2700, 3150, 171),
         (3600, 2700, 2835, 223),
     ];
+
+    /// Feed `n` samples of `value` into `est`.
+    const fn feed(est: &mut ZeroEstimator, value: u16, n: u32) {
+        let mut i = 0_u32;
+        while i < n {
+            est.add(value);
+            i = i.saturating_add(1);
+        }
+    }
 
     // --- Calibration derivation -------------------------------------------
     // Boot flow: entry_full keeps its DEFAULT_FULL_RANGE-derived default and
@@ -640,6 +650,42 @@ const _: () = {
     floating.entry_zero = 3100;
     assert!(!floating.apply_boot_zero(4095) && !floating.is_calibrated(), "a floating sensor must be disabled");
 
+    // --- Boot resting-point estimate ----------------------------------------
+    // A key at rest throughout: the plain average.
+    let mut quiet = ZeroEstimator::NEW;
+    feed(&mut quiet, 3100, 512);
+    assert!(matches!(quiet.finish(), Some(3100)), "a key at rest must yield its resting value");
+
+    // Alternating noise around the resting value averages out.
+    let mut noisy = ZeroEstimator::NEW;
+    let mut i = 0_u32;
+    while i < 256 {
+        noisy.add(3095);
+        noisy.add(3105);
+        i = i.saturating_add(1);
+    }
+    assert!(matches!(noisy.finish(), Some(3100)), "symmetric noise must average out");
+
+    // A single full-scale spike (e.g. a power-up transient) is ignored.
+    let mut spike = ZeroEstimator::NEW;
+    spike.add(4095);
+    feed(&mut spike, 3100, 511);
+    assert!(matches!(spike.finish(), Some(3100)), "a single spike must not move the resting value");
+
+    // A key pressed for most of the window and released at the end still
+    // yields its true resting value.
+    let mut touched = ZeroEstimator::NEW;
+    feed(&mut touched, 2000, 400);
+    feed(&mut touched, 3100, 112);
+    assert!(matches!(touched.finish(), Some(3100)), "a key released during the window must yield its rest");
+
+    // A key held throughout yields its held value (resting_zero then falls
+    // back to the reference).
+    let mut held_est = ZeroEstimator::NEW;
+    feed(&mut held_est, 2000, 512);
+    assert!(matches!(held_est.finish(), Some(2000)), "a held key must yield its held value");
+    assert!(ZeroEstimator::NEW.finish().is_none(), "no samples must yield no estimate");
+
     // --- Scoring and derivation helpers -------------------------------------
     // Stock thresholds are exclusive: the range must exceed each bound.
     assert!(cycle_weight(AUTO_CALIB_MIN_RANGE) == 0, "a range at the minimum must score nothing");
@@ -740,6 +786,9 @@ pub struct HallCfg {
     /// Minimum travel threshold in mm/20 units (1 = 0.05 mm) before a key is
     /// considered actuated.
     pub actuation_pt:           u8           = 20,
+    /// Number of full-matrix passes fed into each key's boot resting-point
+    /// estimate ([`ZeroEstimator`]).
+    pub calib_passes:           u32          = 512,
     /// Duration of the full-travel sampling window during first-boot
     /// calibration.
     pub full_calib_duration:    Duration     = Duration::from_secs(180),
@@ -827,6 +876,88 @@ pub enum KeyCalibState {
     Waiting,
 }
 
+/// Streaming estimate of one key's resting (zero-travel) ADC value from the
+/// boot calibration passes.
+///
+/// Samples are averaged in blocks of [`ZERO_BLOCK_SAMPLES`], and the result
+/// is the second-highest block average:
+///
+/// - a single outlier (a spike, a power-up transient) moves only one block
+///   average, which is then not the one chosen;
+/// - a key touched for part of the window only lowers the blocks it was pressed
+///   in (lower ADC = more travel), so the blocks where it was at rest still
+///   give its true resting value, as long as it rested for at least two blocks;
+/// - for a key at rest throughout it matches the plain average to within a
+///   fraction of a count.
+///
+/// A key held for the whole window yields its held value, which
+/// [`resting_zero`] then replaces with the reference.
+#[derive(Clone, Copy)]
+pub struct ZeroEstimator {
+    /// Highest block average so far.
+    best:   u16,
+    /// Number of completed blocks.
+    blocks: u16,
+    /// Samples in the current block.
+    count:  u16,
+    /// Second-highest block average so far.
+    second: u16,
+    /// Sum of the samples in the current block.
+    sum:    u32,
+}
+
+impl ZeroEstimator {
+    /// No samples yet.
+    pub const NEW: Self = Self { best: 0, blocks: 0, count: 0, second: 0, sum: 0 };
+
+    /// Add one ADC sample.
+    pub const fn add(&mut self, raw: u16) {
+        self.sum = self.sum.saturating_add(u32::from(raw));
+        self.count = self.count.saturating_add(1);
+        if self.count >= ZERO_BLOCK_SAMPLES {
+            let mean = self.mean();
+            self.push(mean);
+            self.sum = 0;
+            self.count = 0;
+        }
+    }
+
+    /// The resting estimate: the second-highest block average, or with
+    /// fewer than two complete blocks the best available average; `None`
+    /// without any sample.
+    #[must_use = "returns the estimate without side effects"]
+    pub const fn finish(self) -> Option<u16> {
+        match self.blocks {
+            0 if self.count == 0 => None,
+            0 => Some(self.mean()),
+            1 => Some(self.best),
+            _ => Some(self.second),
+        }
+    }
+
+    /// Average of the current block's samples.
+    const fn mean(&self) -> u16 {
+        let avg = match self.sum.checked_div(u32::from(self.count)) {
+            Some(avg) => avg,
+            None => 0,
+        };
+        u16::try_from(avg).unwrap_or(u16::MAX)
+    }
+
+    /// Record a completed block average.
+    const fn push(&mut self, mean: u16) {
+        if mean > self.best {
+            self.second = self.best;
+            self.best = mean;
+        } else if mean > self.second {
+            self.second = mean;
+        } else {
+            // Neither of the two highest blocks.
+        }
+        self.blocks = self.blocks.saturating_add(1);
+    }
+}
+
 /// All per-key data accessed on every scan iteration, in a single flat struct.
 ///
 /// Fields are listed alphabetically. The STM32F401's Cortex-M4 has no data
@@ -903,8 +1034,9 @@ pub struct KeyEntry {
 
 impl KeyEntry {
     /// Apply the power-on zero pass to this key the way the stock firmware
-    /// does (`calibrate()` in `CALIB_ZERO_TRAVEL_POWER_ON`), given the average
-    /// `mean` of [`BOOT_ZERO_SAMPLES`] scans. Returns whether the key's resting
+    /// does (`calibrate()` in `CALIB_ZERO_TRAVEL_POWER_ON`), given the boot
+    /// resting estimate `mean` (see [`ZeroEstimator`]; stock uses a plain
+    /// average of 8 scans). Returns whether the key's resting
     /// point was stored for the first time and should be written back.
     ///
     /// The stored calibration is the baseline. No stored zero stands for
@@ -1019,6 +1151,19 @@ impl KeyEntry {
             self.entry_full
         };
         self.apply_calib(resting, full);
+    }
+
+    /// Whether [`KeyEntry::auto_calib_step`] uses its timestamp for `raw`:
+    /// only while a press/release cycle is tracked or about to start. Lets
+    /// the scan skip reading the timer for keys at rest.
+    #[must_use = "returns whether a timestamp is needed, without side effects"]
+    #[inline]
+    pub const fn auto_calib_needs_time(&self, raw: u16) -> bool {
+        match self.ac_phase {
+            AutoCalibPhase::Armed => raw <= AUTO_CALIB_FULL_TRAVEL_THRESHOLD,
+            AutoCalibPhase::Pressing | AutoCalibPhase::Releasing => true,
+            AutoCalibPhase::Committed | AutoCalibPhase::Idle => false,
+        }
     }
 
     /// The releasing phase of [`KeyEntry::auto_calib_step`]: track the peak,

@@ -138,7 +138,10 @@ fn step_key(entry: &mut KeyEntry, raw: u16, tuning: RtTuning, now: &mut Option<u
         return;
     }
 
-    entry.auto_calib_step(raw, *now.get_or_insert_with(coarse_ms_now));
+    // Read the timer only when the auto-calibrator uses it (at most once
+    // per column), so keys at rest cost no timer access.
+    let now_ms = if entry.auto_calib_needs_time(raw) { *now.get_or_insert_with(coarse_ms_now) } else { 0 };
+    entry.auto_calib_step(raw, now_ms);
 
     // Skip if the reading has not changed beyond the noise gate.
     if likely(entry.last_raw.abs_diff(raw) <= tuning.noise_gate) {

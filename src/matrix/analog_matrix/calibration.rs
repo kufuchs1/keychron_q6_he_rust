@@ -16,7 +16,6 @@ use crate::{
         analog_matrix::types::{
             BOOT_ZERO_MAX,
             BOOT_ZERO_MIN,
-            BOOT_ZERO_SAMPLES,
             CALIB_HOLD_DURATION_MS,
             CALIB_PRESS_THRESHOLD,
             CALIB_SETTLE_AFTER_ALL_DONE,
@@ -24,6 +23,7 @@ use crate::{
             KeyCalibState,
             REF_ZERO_TRAVEL,
             ZERO_TRAVEL_DEAD_ZONE,
+            ZeroEstimator,
             entry_full_from,
             resting_zero,
             zero_plausible,
@@ -108,36 +108,37 @@ pub(super) fn apply_boot_zero(keys: &mut KeyMatrix, means: &[[u16; COL]; ROW]) -
     changed && all_in_window
 }
 
-/// Measure every key's resting ADC value: the average of
-/// [`BOOT_ZERO_SAMPLES`] full-matrix scans, as in the stock firmware.
+/// Measure every key's resting ADC value over `passes` full-matrix scans.
 ///
 /// All keys should be fully released during this pass. The first
 /// [`ZERO_DISCARD_PASSES`] scans after the sequence starts are discarded
-/// (the first readings after power-up are unreliable). The plain average is
-/// returned; the dead zone, the resting window and the held-key handling are
-/// applied by the callers.
+/// (the first readings after power-up are unreliable). Each key's samples go
+/// through a [`ZeroEstimator`], which ignores outliers and keys touched for
+/// part of the window; stock uses a plain average of 8 scans instead. The
+/// dead zone, the resting window and the held-key handling are applied by the
+/// callers. A key without samples (`passes == 0`) reads as
+/// [`REF_ZERO_TRAVEL`].
 pub(super) async fn measure_zero_raw(
     cols: &mut Hc164Cols<'_>,
     seq: &mut ConfiguredSequence<'_, adc::Adc>,
     buf: &mut [u16; ROW],
+    passes: u32,
 ) -> [[u16; COL]; ROW] {
     for _ in 0..ZERO_DISCARD_PASSES {
         scan_pass(cols, seq, buf, |_col, _readings| {}).await;
     }
-    let mut sums = [[0_u32; COL]; ROW];
-    for _ in 0..BOOT_ZERO_SAMPLES {
+    let mut estimators = [[ZeroEstimator::NEW; COL]; ROW];
+    for _ in 0..passes {
         scan_pass(cols, seq, buf, |col, readings| {
-            for (sum_row, &raw) in sums.iter_mut().zip(readings.iter()) {
-                if let Some(sum) = sum_row.get_mut(col) {
-                    *sum = sum.saturating_add(u32::from(raw));
+            for (est_row, &raw) in estimators.iter_mut().zip(readings.iter()) {
+                if let Some(est) = est_row.get_mut(col) {
+                    est.add(raw);
                 }
             }
         })
         .await;
     }
-    sums.map(|sum_row| {
-        sum_row.map(|sum| u16::try_from(sum.checked_div(u32::from(BOOT_ZERO_SAMPLES)).unwrap_or(0)).unwrap_or(u16::MAX))
-    })
+    estimators.map(|est_row| est_row.map(|est| est.finish().unwrap_or(REF_ZERO_TRAVEL)))
 }
 
 /// Write auto-calibration results to the EEPROM as they arrive, like the stock
@@ -259,7 +260,7 @@ pub(super) async fn run_first_boot_calib(
     storage: &mut Storage<'_, '_>,
 ) {
     BACKLIGHT_CH.sender().send(BacklightCmd::CalibPhase(CalibPhase::Zero)).await;
-    let means = measure_zero_raw(cols, seq, buf).await;
+    let means = measure_zero_raw(cols, seq, buf, cfg.calib_passes).await;
     // Dead zone below the average; a key held during the pass falls back to
     // the reference while dead sensors stay implausible.
     let zero_raw =

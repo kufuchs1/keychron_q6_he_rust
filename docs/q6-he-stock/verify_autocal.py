@@ -46,7 +46,10 @@ fn main() {
         k.entry_full = efull;
         for ev in it {
             let (r, t) = ev.split_once(':').unwrap();
-            k.auto_calib_step(r.parse().unwrap(), t.parse().unwrap());
+            let raw: u16 = r.parse().unwrap();
+            // As in scan.rs: the timer is only read when the step uses it.
+            let now = if k.auto_calib_needs_time(raw) { t.parse().unwrap() } else { 0 };
+            k.auto_calib_step(raw, now);
         }
         let ph = match k.ac_phase { AutoCalibPhase::Idle => 0, AutoCalibPhase::Armed => 1, AutoCalibPhase::Releasing => 2,
                                     AutoCalibPhase::Pressing => 3, AutoCalibPhase::Committed => 4 };

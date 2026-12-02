@@ -164,7 +164,7 @@ EEPROM image at `0x2000_547C`, and the scan mode byte at `0x2000_33BA`.
 
 | | stock | this repo |
 |---|---|---|
-| Boot zero estimate | mean of 8 scans − 20 | same ✔ (after 5 discarded scans) |
+| Boot zero estimate | mean of 8 scans − 20 | **kept**: this firmware's estimator over 512 scans (32-scan blocks, second-highest block mean) − 20, after 5 discarded scans. Same result for a key at rest; a spike or a key touched for part of the window does not pull the zero down |
 | Boot zero acceptance window | [2820, 3500] | same ✔ |
 | Boot zero hysteresis | live zero replaced only if \|Δ\| > 30 from the stored one, then live full = zero − 900 | same ✔ |
 | Write-back of the boot zero | only the very first time (`calibrated & CALI_ZERO_TRAVEL == 0`), when every key was in the window | same ✔ (only keys with no stored zero) |
@@ -220,6 +220,10 @@ Now matched to stock (were listed here before):
   sensitivity (`BOTTOM_DEAD_ZONE` 38 × 0.1 mm) never releases
   (`RT_BOTTOM_DEAD_ZONE` = 228 fine units).
 - **RT release floor**: release at `travel <= act − 0.3 mm` (was `<`).
+- **RT above full travel**: stock ignores travel > 240 while RT-pressed and
+  clamps travel at 245, this firmware clamps at 240. With the bottom dead
+  zone, a release needs travel below 228 − release sensitivity either way, so
+  the release points are identical.
 - **Bounce re-check**: a column whose pressed set differs from what was last
   reported is re-selected and read twice more; the change is reported only
   if both re-reads agree (`ANALOG_DEBOUCE_TIME 3`). Otherwise it is retried
@@ -231,10 +235,10 @@ Now matched to stock (were listed here before):
 |---|---|---|
 | Default key behaviour | profile 1: **regular** mode, actuation **2.0 mm**, release below 1.7 mm (or at 0); profiles 2–3: rapid trigger | rapid trigger always, actuation 1.0 mm |
 | RT sensitivity defaults | 0.4 mm press and release | 0.5 mm press, 0.3 mm release |
-| RT above full travel | travel > 240 ignored while RT-pressed; travel clamps at 245 | travel clamps at 240 |
 | Column settle | 40 µs busy-wait after selecting a column (~1 ms per pass) | executor yield, pipelined DMA (~0.3 ms per pass); kept: a longer settle only helps if a column's outputs are still moving when it is converted (it would show as one key's travel bleeding into the next column's reading); not measured on the board |
 | Advanced modes | DKS (4-stage keys), gamepad/XInput/joystick, toggle, SOCD (snap tap) | none |
 | Profiles | 3, switchable, configured via Keychron Launcher (raw HID) | one fixed config |
 | Backlight | RGB matrix with animations; SNLED SPI at 72 MHz / 16 = **4.5 MHz** (above the SNLED27351's 4 MHz maximum), current tune 0x28 | white backlight + indicators; 3.5 MHz requested, Embassy picks 84 MHz / 32 = **2.625 MHz** (within spec, kept) |
+| ADC clock | prescaler /8: 72 MHz / 8 = 9 MHz, 56-cycle sampling ≈ 6.2 µs per row (`ADC_CCR` = `0x30000` at `0x0801B15E`) | /2: 84 MHz / 2 = 42 MHz (above the 36 MHz spec, this firmware's choice), ≈ 1.3 µs per row; both set `ADC1DC2` (AN4073) |
 | System clock | 72 MHz (`PLLN 144`, `PLLP 4`; PLLCFGR 0x06412408 in the binary) | 84 MHz |
 | Other | NKRO, USB report-rate setting, factory test, wireless code paths | NKRO with boot fallback |
