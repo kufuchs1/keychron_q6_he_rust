@@ -581,11 +581,12 @@ const _: () = {
     assert!(boot.entry_zero == 3140 && boot.calib_zero == 3140, "the new zero must be the average minus 20");
     assert!(boot.entry_full == 3140_u16.saturating_sub(DEFAULT_FULL_RANGE), "a replaced zero must reset the full");
 
-    // No stored zero (a version 1 block): take the measurement, keep the full.
-    let mut migrated = fresh_entry();
-    migrated.entry_full = 2100;
-    assert!(migrated.apply_boot_zero(3141), "a key without a stored zero must store the measurement");
-    assert!(migrated.entry_zero == 3121 && migrated.entry_full == 2100, "migration must keep the stored full");
+    // No stored zero (first-boot calibration could not measure it cleanly):
+    // take the measurement, keep the full.
+    let mut unmeasured = fresh_entry();
+    unmeasured.entry_full = 2100;
+    assert!(unmeasured.apply_boot_zero(3141), "a key without a stored zero must store the measurement");
+    assert!(unmeasured.entry_zero == 3121 && unmeasured.entry_full == 2100, "a missing zero must keep the stored full");
 
     // Held through the boot pass: keep the stored zero, flag the key.
     let mut held_at_boot = fresh_entry();
@@ -845,7 +846,8 @@ pub struct KeyEntry {
     /// the hot-path fields via [`KeyEntry::apply_zero`].
     pub entry_full:    u16 = REF_ZERO_TRAVEL.saturating_sub(DEFAULT_FULL_RANGE),
     /// Persistent resting (zero-travel) ADC reading loaded from / stored to
-    /// EEPROM; 0 when none is stored (first boot or a version 1 block).
+    /// EEPROM; 0 when none is stored (the first-boot calibration could not
+    /// measure it cleanly).
     pub entry_zero:    u16,
     /// Local extremum for rapid-trigger in fine travel units (peak while
     /// pressed, trough while released). Starts at zero travel, the trough of a
@@ -875,7 +877,7 @@ impl KeyEntry {
     ///   mean minus [`ZERO_TRAVEL_DEAD_ZONE`]. It replaces the stored zero only
     ///   if it differs by more than [`BOOT_ZERO_HYSTERESIS`], and then the
     ///   stored full is reset to `zero - DEFAULT_FULL_RANGE`. Without a stored
-    ///   zero (version 1 block) the candidate is stored and the full kept.
+    ///   zero the candidate is stored and the full kept.
     /// - Below [`BOOT_ZERO_MIN`] (key held down): the stored zero is kept and
     ///   the key is flagged so the auto-calibrator waits for its release.
     /// - Above [`BOOT_ZERO_MAX`]: the stored zero is kept.

@@ -85,7 +85,8 @@ The keyboard reboots by itself once flashing is done.
 ## First start
 
 The very first time the firmware boots it needs to learn your keys, and the backlight walks you through it. The
-whole thing takes a couple of minutes and only ever happens again if the saved data is lost or damaged.
+whole thing takes a couple of minutes and only ever happens again if the saved data is lost or damaged, or once after
+updating from a firmware version that stored it in an older format.
 
 | Backlight               | What to do                                                                                                                               |
 | ----------------------- | ---------------------------------------------------------------------------------------------------------------------------------------- |
