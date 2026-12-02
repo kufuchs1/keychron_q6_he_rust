@@ -232,7 +232,7 @@ Now matched to stock (were listed here before):
 | Default key behaviour | profile 1: **regular** mode, actuation **2.0 mm**, release below 1.7 mm (or at 0); profiles 2–3: rapid trigger | rapid trigger always, actuation 1.0 mm |
 | RT sensitivity defaults | 0.4 mm press and release | 0.5 mm press, 0.3 mm release |
 | RT above full travel | travel > 240 ignored while RT-pressed; travel clamps at 245 | travel clamps at 240 |
-| Column settle | 40 µs busy-wait after selecting a column (~1 ms per pass) | executor yield, pipelined DMA (~0.3 ms per pass); kept because the readings show no settling crosstalk, so the wait would only add latency |
+| Column settle | 40 µs busy-wait after selecting a column (~1 ms per pass) | executor yield, pipelined DMA (~0.3 ms per pass); kept: a longer settle only helps if a column's outputs are still moving when it is converted (it would show as one key's travel bleeding into the next column's reading); not measured on the board |
 | Advanced modes | DKS (4-stage keys), gamepad/XInput/joystick, toggle, SOCD (snap tap) | none |
 | Profiles | 3, switchable, configured via Keychron Launcher (raw HID) | one fixed config |
 | Backlight | RGB matrix with animations; SNLED SPI at 72 MHz / 16 = **4.5 MHz** (above the SNLED27351's 4 MHz maximum), current tune 0x28 | white backlight + indicators; 3.5 MHz requested, Embassy picks 84 MHz / 32 = **2.625 MHz** (within spec, kept) |
