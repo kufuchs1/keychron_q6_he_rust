@@ -179,15 +179,19 @@ EEPROM image at `0x2000_547C`, and the scan mode byte at `0x2000_33BA`.
 
 `verify_autocal.py` runs stock's auto-calibration (`0x0800_907C`, timers hooked, EEPROM writes stubbed) and this
 repo's `auto_calib_step` on the same 4000 random typing streams. The streams include full and partial presses,
-re-presses during the release, slow releases and resting drift, gated like stock (|Δraw| > 4).
+re-presses during the release, slow releases and resting drift, gated like stock and now also like this repo
+(|Δraw| > 4).
 
 | Result | Streams |
 |---|---|
-| final calibration identical | 3983 |
-| … with confidence and state also identical | 3980 |
-| differs: stock dropped the zero by more than 50 in one commit (repo safeguard steps by 50) | 16 |
+| live **and stored (EEPROM)** calibration identical | 3986 |
+| … with confidence and state also identical | 3984 |
+| differs: stock dropped the zero by more than 50 in one commit (repo safeguard steps by 50) | 13 |
 | differs: stock scored a rest completed < 30 ms after the peak (repo dwell safeguard) | 1 |
 | unexplained | **0** |
+
+The stored calibration starts equal to the live one in half the streams and offset in the other half, so both commit
+paths are exercised: write-back (> 15 / > 50 from the stored copy) and the `min − 15` session-only full.
 
 ```bash
 python3 docs/q6-he-stock/verify_autocal.py q6_he_ansi_encoder_v1.2.1_2506191145.bin 4000
