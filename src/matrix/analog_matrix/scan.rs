@@ -121,6 +121,10 @@ fn process_column(keys: &mut KeyMatrix, readings: &[u16; ROW], col: usize, tunin
 /// `now` caches the coarse timestamp across the keys of one column.
 #[inline]
 #[optimize(speed)]
+#[expect(
+    clippy::missing_const_for_fn,
+    reason = "false positive: `coarse_ms_now` is not const, so `get_or_insert_with` cannot be const-evaluated"
+)]
 fn step_key(entry: &mut KeyEntry, raw_reading: u16, tuning: RtTuning, now: &mut Option<u32>) -> Option<bool> {
     let raw = raw_reading.clamp(VALID_RAW_MIN, VALID_RAW_MAX);
 

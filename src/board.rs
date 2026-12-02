@@ -6,7 +6,7 @@
 //! boot, and the interrupt bindings. `main` does the task wiring; this
 //! module describes the board.
 
-use crate::{layout::ROW, usb_state};
+use crate::layout::ROW;
 use core::mem::ManuallyDrop;
 use cortex_m::interrupt::free;
 use embassy_stm32::{
@@ -18,7 +18,6 @@ use embassy_stm32::{
     exti,
     gpio::{Flex, Pin, Pull, Speed},
     i2c,
-    interrupt::typelevel,
     pac,
     peripherals::{self, ADC1},
     rcc::{
@@ -48,13 +47,14 @@ bind_interrupts!(
         DMA1_STREAM4 => dma::InterruptHandler<peripherals::DMA1_CH4>;
         DMA1_STREAM2 => dma::InterruptHandler<peripherals::DMA1_CH2>;
         ADC => adc::InterruptHandler<peripherals::ADC1>;
-        EXTI3 => exti::InterruptHandler<typelevel::EXTI3>;
-        EXTI9_5 => exti::InterruptHandler<typelevel::EXTI9_5>;
-        EXTI15_10 => exti::InterruptHandler<typelevel::EXTI15_10>;
+        EXTI3 => exti::InterruptHandler<peripherals::EXTI3>;
+        EXTI9_5 => exti::InterruptHandler<peripherals::EXTI5>;
+        EXTI15_10 => exti::InterruptHandler<peripherals::EXTI12>,
+            exti::InterruptHandler<peripherals::EXTI14>,
+            exti::InterruptHandler<peripherals::EXTI15>;
         OTG_FS => usb::InterruptHandler<peripherals::USB_OTG_FS>;
         I2C3_EV => i2c::EventInterruptHandler<peripherals::I2C3>;
         I2C3_ER => i2c::ErrorInterruptHandler<peripherals::I2C3>;
-        OTG_FS_WKUP => usb_state::OtgWakeupHandler;
     }
 );
 

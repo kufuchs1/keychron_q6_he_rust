@@ -17,7 +17,7 @@ jis_layout = []
 cortex-m = { version = "0", features = ["critical-section-single-core", "inline-asm", "linker-plugin-lto"] }
 cortex-m-rt = { version = "0", features = ["device", "zero-init-ram"] }
 embassy-time = { features = ["tick-hz-1_000_000"], git = "https://github.com/embassy-rs/embassy.git" }
-embassy-stm32 = { features = ["stm32f401rc", "memory-x", "time-driver-tim5", "time", "low-power", "executor-thread", "exti", "unstable-pac", "rt"], git = "https://github.com/embassy-rs/embassy.git" }
+embassy-stm32 = { features = ["stm32f401rc", "memory-x", "time-driver-tim5", "time", "low-power", "executor-thread", "unstable-pac", "rt"], git = "https://github.com/embassy-rs/embassy.git" }
 embassy-sync = { git = "https://github.com/embassy-rs/embassy.git" }
 embassy-executor = { features = ["nightly"], git = "https://github.com/embassy-rs/embassy.git" }
 embassy-embedded-hal = { git = "https://github.com/embassy-rs/embassy.git" }

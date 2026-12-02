@@ -126,7 +126,6 @@ async fn main(spawner: Spawner) {
         &mut EP_OUT_BUFFER.take()[..],
         usb_config,
     );
-    usb_state::enable_otg_wakeup();
     let mut usb = Usb::new(driver);
 
     // PC13 powers the hall-sensor rail; driven high here and handed to the
@@ -136,7 +135,7 @@ async fn main(spawner: Spawner) {
     // PC5: hardware wake line of the spacebar, pulled up so it idles high;
     // pressing the spacebar pulls it low, and the matrix parks on that falling
     // edge during USB suspend.
-    let wake = ExtiInput::new(peripheral.PC5, peripheral.EXTI5, Pull::Up, Irqs);
+    let wake = ExtiInput::new_async(peripheral.PC5, peripheral.EXTI5, Pull::Up, Irqs);
 
     // HC164 columns
     let ds = Flex::new(peripheral.PB3);
@@ -193,15 +192,15 @@ async fn main(spawner: Spawner) {
     let adc_part = AdcPart::new(adc, row_pins, peripheral.DMA2_CH0, SampleTime::Cycles56);
     let mut matrix = AnalogHallMatrix::new(adc_part, cols, HallCfg::default(), eeprom, crc, matrix_power, wake);
     // Rotary encoder
-    let pin_a = ExtiInput::new(peripheral.PB14, peripheral.EXTI14, Pull::Up, Irqs);
-    let pin_b = ExtiInput::new(peripheral.PB15, peripheral.EXTI15, Pull::Up, Irqs);
+    let pin_a = ExtiInput::new_async(peripheral.PB14, peripheral.EXTI14, Pull::Up, Irqs);
+    let pin_b = ExtiInput::new_async(peripheral.PB15, peripheral.EXTI15, Pull::Up, Irqs);
     let mut encoder = Encoder::new(pin_a, pin_b);
-    let enc_sw_pin = ExtiInput::new(peripheral.PA3, peripheral.EXTI3, Pull::Up, Irqs);
+    let enc_sw_pin = ExtiInput::new_async(peripheral.PA3, peripheral.EXTI3, Pull::Up, Irqs);
     let (enc_sw_row, enc_sw_col) = ENCODER_SWITCH_POS;
     let mut enc_switch = EncoderSwitch::new(enc_sw_pin, enc_sw_row, enc_sw_col);
 
     // Mac/Windows switch: high selects the Mac layer, low the Windows layer.
-    let layer_toggle_pin = ExtiInput::new(peripheral.PB12, peripheral.EXTI12, Pull::Up, Irqs);
+    let layer_toggle_pin = ExtiInput::new_async(peripheral.PB12, peripheral.EXTI12, Pull::Up, Irqs);
     let mut layer_toggle = LayerToggle::new(layer_toggle_pin, set_layer_toggle_pull);
 
     let mut keyboard = Keyboard::new();

@@ -6,25 +6,17 @@
 //! the matrix (via `USB_ACTIVE`). Nothing polls; both consumers react to edges.
 //!
 //! The same task gates STOP mode: a [`WakeGuard`] blocks STOP whenever the bus
-//! is not suspended. While suspended the guard is released and the OTG PHY
-//! clock is gated; [`OtgWakeupHandler`] wakes the chip on host resume or bus
-//! reset through the OTG FS wakeup EXTI line.
+//! is not suspended, from boot on. The OTG PHY clock gating while suspended
+//! and the OTG FS wakeup EXTI line that wakes the chip on host resume or bus
+//! reset are handled by embassy-stm32's USB driver (`low-power` feature).
 
 use crate::backlight::processor::{BACKLIGHT_CH, BacklightCmd};
 use core::future::pending;
-use cortex_m::interrupt::free;
-use embassy_stm32::{
-    interrupt::typelevel::{Handler, Interrupt as _, OTG_FS_WKUP},
-    pac::{EXTI, USB_OTG_FS},
-    rcc::{StopMode, WakeGuard},
-};
+use embassy_stm32::rcc::{StopMode, WakeGuard};
 use embassy_sync::{
     blocking_mutex::raw::CriticalSectionRawMutex,
     watch::{Receiver, Watch},
 };
-
-/// EXTI line connected to the OTG FS wakeup event (RM0368 §10.2.5).
-const OTG_FS_WKUP_LINE: usize = 18;
 
 /// Latest USB lifecycle state.
 ///
@@ -103,64 +95,24 @@ impl UsbStateTask {
         }
     }
 
-    /// Allow STOP mode and gate the OTG PHY clock while suspended; block STOP
-    /// and ungate the PHY clock otherwise.
+    /// Allow STOP mode while suspended; block it otherwise.
     ///
-    /// Gating is skipped if the core no longer reports suspend.
+    /// The USB driver gates the OTG PHY clock on suspend and arms the OTG FS
+    /// wakeup line itself; this guard additionally keeps STOP blocked before
+    /// the first bus reset, which the driver does not.
     fn set_suspended(&mut self, suspended: bool) {
         if suspended {
-            free(|_| {
-                if USB_OTG_FS.dsts().read().suspsts() {
-                    USB_OTG_FS.pcgcctl().modify(|w| w.set_stppclk(true));
-                }
-            });
             self.stop_block = None;
+        } else if self.stop_block.is_none() {
+            self.stop_block = Some(WakeGuard::new(StopMode::Stop1));
         } else {
-            if self.stop_block.is_none() {
-                self.stop_block = Some(WakeGuard::new(StopMode::Stop1));
-            }
-            USB_OTG_FS.pcgcctl().modify(|w| w.set_stppclk(false));
+            // Already blocking STOP.
         }
     }
 }
 
 impl Default for UsbStateTask {
     fn default() -> Self { Self::new() }
-}
-
-/// Interrupt handler for the OTG FS wakeup EXTI line.
-///
-/// Runs after the executor has restored the clock tree on leaving STOP.
-/// Clears the line's pending bit and ungates the OTG PHY clock so the core can
-/// process the resume or bus reset that raised the line.
-pub struct OtgWakeupHandler;
-
-impl Handler<OTG_FS_WKUP> for OtgWakeupHandler {
-    unsafe fn on_interrupt() {
-        EXTI.pr(0).write(|w| w.set_line(OTG_FS_WKUP_LINE, true));
-        USB_OTG_FS.pcgcctl().modify(|w| w.set_stppclk(false));
-    }
-}
-
-/// Route the OTG FS wakeup event to its EXTI line on the rising edge and
-/// enable its interrupt, so host activity wakes the chip from STOP.
-///
-/// Call once after the USB driver has been created; bind
-/// [`OtgWakeupHandler`] to `OTG_FS_WKUP`.
-pub fn enable_otg_wakeup() {
-    free(|_| {
-        EXTI.ftsr(0).modify(|w| w.set_line(OTG_FS_WKUP_LINE, false));
-        EXTI.rtsr(0).modify(|w| w.set_line(OTG_FS_WKUP_LINE, true));
-        EXTI.pr(0).write(|w| w.set_line(OTG_FS_WKUP_LINE, true));
-        EXTI.imr(0).modify(|w| w.set_line(OTG_FS_WKUP_LINE, true));
-    });
-    OTG_FS_WKUP::unpend();
-    // SAFETY: `OtgWakeupHandler` only clears its own EXTI pending bit and the
-    // OTG PHY clock gate; it takes no locks and shares no state with code
-    // running inside critical sections.
-    unsafe {
-        OTG_FS_WKUP::enable();
-    }
 }
 
 /// Wait until the bus is suspended.

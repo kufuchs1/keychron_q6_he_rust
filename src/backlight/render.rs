@@ -16,7 +16,7 @@ use embassy_stm32::{
     mode::Async,
     spi::{Spi, mode::Master},
 };
-use embassy_sync::blocking_mutex::raw::ThreadModeRawMutex;
+use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_time::Timer;
 use embedded_hal_async::spi::ErrorType;
 use snled27351_driver::{Driver, TransportError, transport::spi::Controller};
@@ -46,7 +46,7 @@ const SOFTSTART_RAMP_MS: u32 = 1000;
 pub(super) const CHIP_COUNT: usize = 2;
 
 /// Concrete SPI device type wrapping one chip-select pin.
-pub(super) type Device = SpiDevice<'static, ThreadModeRawMutex, Spi<'static, Async, Master>, Output<'static>>;
+pub(super) type Device = SpiDevice<'static, CriticalSectionRawMutex, Spi<'static, Async, Master>, Output<'static>>;
 /// Concrete SPI transport type for this keyboard.
 pub(super) type Transport = Controller<Device, Output<'static>, CHIP_COUNT>;
 /// Concrete driver type for this keyboard.
