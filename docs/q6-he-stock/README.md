@@ -126,3 +126,48 @@ python3 docs/q6-he-stock/verify.py q6_he_ansi_encoder_v1.2.1_2506191145.bin 709b
 | Max travel clamp | 245 | 240 |
 | Rounding | round-to-nearest | round-to-nearest ✔ (was truncate) |
 | Valid raw window | 1200..=3500 | `VALID_RAW_MIN/MAX` 1200..=3500 ✔ |
+
+## 5. Zero point and auto-calibration (stock, decoded from disassembly)
+
+Per-key auto-calibration state lives at `0x2000_33BC` (10 bytes/key). Working calibration is at `0x2000_55F8`, the
+EEPROM image at `0x2000_547C`, and the scan mode byte at `0x2000_33BA`.
+
+### 5.1 Boot zero (scan task `0x0800_AA9C`, mode 1 set at the end of EEPROM init `0x0800_981C`)
+
+1. Wait 7 scan passes, then take the **mean of the last 8 samples** per key.
+2. If the mean is in **[2820, 3500]**: `candidate = mean − 20`. The stored zero is replaced **only if
+   |candidate − stored| > 30**. When it is replaced, full is reset to `mean − 920` (= zero − 900).
+3. If the mean is outside that window, the stored zero is kept. If it is below 2820 (key held at boot), the key is
+   flagged so auto-calibration ignores it until it rises above 2820. The pass is then not saved.
+4. If every key was in range, the new zeros are copied into the EEPROM image and saved, the image is sanitised (zero 0
+   → 3000, full 0 → zero − 900), and the scales are recomputed.
+
+### 5.2 Auto-calibration (`0x0800_907C`, called only for readings that pass the |Δraw| > 4 gate)
+
+| State | Behaviour |
+|---|---|
+| 0 idle | If held-at-boot flagged: wait for raw > 2820. Then → 1 and **confidence reset to 0** |
+| 1 armed | Wait for **raw ≤ 2199** (absolute); store min = raw, t = now → 3 |
+| 3 pressing | New min → min = raw, t = now. Within 100 of min → t = now. Risen **> 800** above min → peak = raw, n = 0 → 2 |
+| 2 releasing | raw > peak → peak = raw, n = 0. raw < peak − 50 → **abort → 1**. Otherwise store sample; after **8 samples**: if now − t < 1000 ms, `zero_cand = mean8 − 20`, and if `zero_cand − min > 1100`, **confidence += 6** (12 if a per-key flag bit 0 is set, which nothing in this image sets). → 1 either way |
+| commit (after scoring) | confidence ≥ 12 → state 4. new zero = zero_cand, new full = min + 80; applied if \|Δzero\| > 10 or \|Δfull\| > 30. Then EEPROM image updated if \|Δzero\| > 15 or \|Δfull\| > 50; otherwise working full is set to **min − 15**. Scales recomputed |
+| 4 committed | Wait for raw > zero_cand + 50 → 0 |
+
+### 5.3 Compared with this repo
+
+| | stock | this repo |
+|---|---|---|
+| Boot zero estimate | mean of 8 scans − 20 | `ZeroEstimator` blocks of 32 − 20 (`ZERO_TRAVEL_DEAD_ZONE`) |
+| Boot zero acceptance window | [2820, 3500] absolute | REF ± 500 = [2621, 3621] |
+| Boot zero hysteresis | only replace if \|Δ\| > 30 | always replaced |
+| Full after a zero change at boot | reset to zero − 900 | kept (unless implausible) |
+| Key held at boot | keep stored zero, ignore in auto-cal until > 2820 | fall back to REF (3121) |
+| Auto-cal press trigger | raw ≤ 2199 | raw < 2321 (REF − 900 + 100) |
+| Release trigger / bottom jitter | > 800 / 100 | 800 / 100 ✔ |
+| Zero candidate | mean of 8 samples within 50 of peak, − 20 | single peak − 20, after 30 ms dwell |
+| Scoring | range > 1100 → +6 (two cycles commit) | graded 900/1000/1100 → 3/4/12 (one deep cycle commits) |
+| Release-time window | 1000 ms | 1000 ✔ |
+| Commit hysteresis zero / full | 10 / 30 | 10 / 40 |
+| Zero step limit | none | max 50 down per commit |
+| After commit | wait for release > zero + 50; confidence reset when idle | back to idle, confidence reset at commit |
+| full on small change | min − 15 (quirk) | min + 80 |
