@@ -150,6 +150,12 @@ pub const CALIB_SETTLE_AFTER_ALL_DONE: Duration = Duration::from_millis(2000);
 /// considered to have a valid hall-effect sensor at its position.
 pub const CALIB_ZERO_TOLERANCE: u16 = 500;
 
+/// Travel (fine units, 1/60 mm) of the rapid-trigger bottom dead zone: a
+/// pressed key is not rapid-trigger released while its travel is at or above
+/// this minus the release sensitivity, so jitter at the physical bottom never
+/// releases it (stock: `BOTTOM_DEAD_ZONE` 38 × 0.1 mm = 3.8 mm).
+pub const RT_BOTTOM_DEAD_ZONE: u8 = 228;
+
 /// Default full-range calibration delta used when no better value is available.
 pub const DEFAULT_FULL_RANGE: u16 = 900;
 
@@ -421,6 +427,20 @@ const _: () = {
         matches!(hyst.step_rapid_trigger(60, tuning), Some(true)),
         "a key released above the release floor must re-fire right at the actuation point"
     );
+
+    // Stock releases at the release floor itself (`travel <= deactn`), which
+    // matters when the release sensitivity is coarser than the hysteresis.
+    let coarse = RtTuning::from_cfg(HallCfg { rt_sensitivity_release: 20, .. });
+    let mut floor = fresh_entry();
+    assert!(matches!(floor.step_rapid_trigger(60, coarse), Some(true)), "reaching the actuation point must press");
+    assert!(matches!(floor.step_rapid_trigger(42, coarse), Some(false)), "reaching the release floor must release");
+
+    // Bottom dead zone: no rapid-trigger release while travel stays at or
+    // above RT_BOTTOM_DEAD_ZONE minus the release sensitivity (210 here).
+    let mut bottom = fresh_entry();
+    assert!(matches!(bottom.step_rapid_trigger(240, tuning), Some(true)), "a full press must press");
+    assert!(bottom.step_rapid_trigger(215, tuning).is_none(), "jitter near the bottom must not release");
+    assert!(matches!(bottom.step_rapid_trigger(209, tuning), Some(false)), "leaving the dead zone must release");
 
     // An RT release inside the hysteresis band is not a full reset: the key
     // re-fires only after the press sensitivity, as anywhere else.
@@ -750,7 +770,7 @@ pub struct RtTuning {
     pub act_threshold:       u8,
     /// Raw ADC delta at or below which readings are treated as noise.
     pub noise_gate:          u16,
-    /// Travel below which a pressed key is released unconditionally and a
+    /// Travel at or below which a pressed key is released unconditionally and a
     /// released key fully resets: the actuation point minus the release
     /// hysteresis, in fine travel units.
     pub release_floor:       u8,
@@ -760,8 +780,8 @@ pub struct RtTuning {
     /// Minimum downward travel from the peak required to register a
     /// release, in fine travel units.
     pub sensitivity_release: u8,
-    /// Lower clamp applied to the released-side extremum once a key falls
-    /// below [`RtTuning::release_floor`], so it re-fires cleanly at the
+    /// Lower clamp applied to the released-side extremum once a key reaches
+    /// [`RtTuning::release_floor`], so it re-fires cleanly at the
     /// actuation point.
     pub trough_floor:        u8,
 }
@@ -1128,17 +1148,20 @@ impl KeyEntry {
     /// or release transition so the next direction starts fresh from the
     /// transition point.
     ///
-    /// A pressed key is released when it rises `sensitivity_release` above
-    /// its peak, or unconditionally once it is above
-    /// [`RtTuning::release_floor`] (the actuation point plus the release
-    /// hysteresis), so a key resting right at the actuation point cannot
-    /// chatter. Above the release floor the key counts as fully reset:
-    /// [`RtTuning::trough_floor`] clamps the trough so it re-fires right at
-    /// the actuation point instead of needing a further `sensitivity_press`.
+    /// Follows the stock firmware's `rapid_trigger_action`. A pressed key is
+    /// released when it rises `sensitivity_release` above its peak, except
+    /// within the bottom dead zone ([`RT_BOTTOM_DEAD_ZONE`] minus the release
+    /// sensitivity), where bottom-out jitter must not release it; and
+    /// unconditionally once it reaches [`RtTuning::release_floor`] (the
+    /// actuation point minus the release hysteresis), so a key resting right
+    /// at the actuation point cannot chatter. At or above the release floor
+    /// the key counts as fully reset: [`RtTuning::trough_floor`] clamps the
+    /// trough so it re-fires right at the actuation point instead of needing a
+    /// further `sensitivity_press`.
     #[inline]
     #[optimize(speed)]
     pub const fn step_rapid_trigger(&mut self, new_travel: u8, tuning: RtTuning) -> Option<bool> {
-        let below_release_floor = new_travel < tuning.release_floor;
+        let below_release_floor = new_travel <= tuning.release_floor;
         let now_pressed = if self.pressed {
             // Track the peak while held; release when travel drops at least
             // `sensitivity_release` below it, or below the release floor.
@@ -1147,6 +1170,7 @@ impl KeyEntry {
                 false
             } else {
                 new_travel > self.extremum.saturating_sub(tuning.sensitivity_release)
+                    || new_travel >= RT_BOTTOM_DEAD_ZONE.saturating_sub(tuning.sensitivity_release)
             }
         } else {
             // Track the trough while released; re-press when travel climbs at

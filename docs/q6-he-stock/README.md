@@ -214,16 +214,29 @@ It was not emulated: the stock scan task depends on the ADC/DMA hardware state.
 
 ## 6. Remaining differences (from Keychron's source, not changed)
 
+Now matched to stock (were listed here before):
+
+- **RT bottom dead zone**: while pressed, travel at or above 3.8 mm − release
+  sensitivity (`BOTTOM_DEAD_ZONE` 38 × 0.1 mm) never releases
+  (`RT_BOTTOM_DEAD_ZONE` = 228 fine units).
+- **RT release floor**: release at `travel <= act − 0.3 mm` (was `<`).
+- **Bounce re-check**: a column whose pressed set differs from what was last
+  reported is read twice more while still selected; the change is reported
+  only if both re-reads agree (`ANALOG_DEBOUCE_TIME 3`). Otherwise it is
+  retried on the next pass.
+- **Column settle**: 40 µs after selecting a column, awaited on a timer so
+  other tasks keep running (stock busy-waits with `wait_us(40)`). This
+  replaces the pipelined DMA scan; a full pass now takes about 1 ms, as on
+  stock.
+
+
 | Area | Stock (`2025q3` source) | This repo |
 |---|---|---|
 | Default key behaviour | profile 1: **regular** mode, actuation **2.0 mm**, release below 1.7 mm (or at 0); profiles 2–3: rapid trigger | rapid trigger always, actuation 1.0 mm |
 | RT sensitivity defaults | 0.4 mm press and release | 0.5 mm press, 0.3 mm release |
-| RT near the bottom | RT release disabled while travel ≥ 38 × 6 − release sensitivity (`BOTTOM_DEAD_ZONE`) | no bottom dead zone |
-| RT release floor | `travel ≤ act − 0.3 mm` | `travel < act − 0.3 mm` (off by one unit) |
 | RT above full travel | travel > 240 ignored while RT-pressed; travel clamps at 245 | travel clamps at 240 |
-| Bounce re-check | a column whose pressed set changed is re-read up to 2 more times; the change is dropped if the reads disagree (`ANALOG_DEBOUCE_TIME 3`) | none |
-| Column settle | 40 µs after selecting a column | executor yield, pipelined DMA |
 | Advanced modes | DKS (4-stage keys), gamepad/XInput/joystick, toggle, SOCD (snap tap) | none |
 | Profiles | 3, switchable, configured via Keychron Launcher (raw HID) | one fixed config |
-| Backlight | RGB matrix with animations; SNLED SPI at 84 MHz / 16 = 5.25 MHz, current tune 0x28 | white backlight + indicators, SPI 3.5 MHz |
+| Backlight | RGB matrix with animations; SNLED SPI at 72 MHz / 16 = **4.5 MHz** (above the SNLED27351's 4 MHz maximum), current tune 0x28 | white backlight + indicators; 3.5 MHz requested, Embassy picks 84 MHz / 32 = **2.625 MHz** (within spec, kept) |
+| System clock | 72 MHz (`PLLN 144`, `PLLP 4`; PLLCFGR 0x06412408 in the binary) | 84 MHz |
 | Other | NKRO, USB report-rate setting, factory test, wireless code paths | NKRO with boot fallback |

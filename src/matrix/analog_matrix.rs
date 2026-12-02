@@ -23,10 +23,7 @@ use crate::{
     usb_state::USB_ACTIVE,
 };
 use core::{array::from_fn, future::pending};
-use embassy_futures::{
-    select::{Either, select},
-    yield_now,
-};
+use embassy_futures::select::{Either, select};
 use embassy_stm32::{
     Peri,
     adc::{Adc, ConfiguredSequence, SampleTime},
@@ -267,16 +264,15 @@ impl AnalogHallMatrix {
     }
 }
 
-/// Run one full matrix pass: for each column, yield to the executor (doubling
-/// as the column settle delay), read all row ADCs into `buf`, advance the
+/// Run one full matrix pass: for each column, wait the column settle delay
+/// (a timer await), read all row ADCs into `buf`, advance the
 /// HC164 walking-one, and hand the readings to `on_col` together with the
 /// column index.
 ///
 /// Shared by every calibration pass and the sequential suspend/resume passes
 /// in `scan`, so the column-sequencing protocol stays in one place and cannot
 /// drift between them. Only the full-rate scan loop (`scan::active_scan`)
-/// does not use it: it pipelines processing into the DMA window instead of
-/// running it after the read.
+/// does not use it: it re-reads a changed column before advancing.
 async fn scan_pass<F>(
     cols: &mut Hc164Cols<'_>,
     seq: &mut ConfiguredSequence<'_, adc::Adc>,
@@ -287,7 +283,7 @@ async fn scan_pass<F>(
 {
     cols.reset();
     for col in 0..COL {
-        yield_now().await;
+        Timer::after(scan::COLUMN_SETTLE).await;
         seq.read(buf).await;
         cols.advance();
         on_col(col, buf);
