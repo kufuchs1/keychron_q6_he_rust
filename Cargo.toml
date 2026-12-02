@@ -12,6 +12,9 @@ license = "MIT OR Apache-2.0"
 ansi_layout = []
 iso_layout = []
 jis_layout = []
+# Drive PC4 high around each column conversion of the scan loop, for
+# measuring the column settle and pass time with a logic analyzer.
+scan-timing = []
 
 [dependencies]
 cortex-m = { version = "0", features = ["critical-section-single-core", "inline-asm", "linker-plugin-lto"] }

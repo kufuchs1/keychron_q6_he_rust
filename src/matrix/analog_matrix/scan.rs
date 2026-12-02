@@ -14,7 +14,7 @@
 //! points.
 
 use crate::{
-    board::Q6RowPins,
+    board::{Q6RowPins, scan_timing},
     keyboard::send_key,
     layout::{COL, ROW, valid_readings},
     matrix::{
@@ -232,12 +232,14 @@ async fn active_scan(
         for col in 0..COL {
             // Column settle delay; also the executor yield point.
             yield_now().await;
+            scan_timing(true);
             join(seq.read(buf), async {
                 if let Some(done_col) = prev_col {
                     process_column(keys, &prev, done_col, tuning);
                 }
             })
             .await;
+            scan_timing(false);
             cols.advance();
             swap(buf, &mut prev);
             let Some(done_col) = prev_col.replace(col) else { continue };
