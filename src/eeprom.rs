@@ -20,7 +20,6 @@
 //! firmware does.
 
 use cortex_m::asm::delay;
-use embassy_futures::yield_now;
 use embassy_stm32::{
     gpio::{Flex, Pull, Speed},
     i2c::{Error, Error::Overrun, I2c, mode::MasterMode},
@@ -67,6 +66,9 @@ const READY_POLL_INTERVAL: Duration = Duration::from_micros(20);
 const BUS_IDLE_TIMEOUT: Duration = Duration::from_millis(25);
 /// Longest wait for the bus to go idle after a bus clear and reset.
 const BUS_IDLE_AFTER_RECOVERY_TIMEOUT: Duration = Duration::from_millis(2);
+/// Delay between checks of a busy bus. A timer wait rather than a yield, so a
+/// bus that stays busy until a timeout does not keep the executor spinning.
+const BUS_IDLE_POLL_INTERVAL: Duration = Duration::from_micros(20);
 /// SCL pulses of a bus clear: enough to finish any byte the EEPROM is
 /// sending (UM10204 §3.1.16).
 const BUS_CLEAR_PULSES: u8 = 9;
@@ -349,7 +351,7 @@ impl<'peripherals, IM: MasterMode> Ft24c64<'peripherals, IM> {
             if Instant::now() >= deadline {
                 return false;
             }
-            yield_now().await;
+            Timer::after(BUS_IDLE_POLL_INTERVAL).await;
         }
     }
 
