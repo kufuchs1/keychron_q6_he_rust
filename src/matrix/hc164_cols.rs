@@ -5,9 +5,13 @@ use embassy_time::{Duration, Instant, Timer};
 /// Time a newly selected column gets before its rows are converted, so the
 /// hall sensors' outputs and the row lines have settled on the new column.
 ///
-/// The stock firmware busy-waits 40 µs after every column select; this waits
-/// the same time on a timer instead, leaving the CPU to other tasks.
-const COLUMN_SETTLE: Duration = Duration::from_micros(40);
+/// The scan used to get this time implicitly: before every conversion it
+/// re-polled all device futures, which were joined into one, about 4.6 µs per
+/// column (3,300 passes per second at ~9.8 µs per conversion). Running the
+/// devices as separate tasks removed most of that gap, so it is now an
+/// explicit wait of at least the old gap: one tick more than it, because the
+/// deadline is taken on the 1 µs tick and can fall up to a tick early.
+const COLUMN_SETTLE: Duration = Duration::from_micros(6);
 
 /// Minimum spacing between HC164 control-line edges, in CPU cycles (at least
 /// 95 ns at 84 MHz).

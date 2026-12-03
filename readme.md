@@ -115,8 +115,8 @@ first proper press.
 
 ## Speed
 
-The full key matrix is read about 900 times per second: each column gets 40 microseconds to settle before it is
-read, as in the stock firmware. On average, scanning adds roughly half a millisecond to a keypress.
+The full key matrix is read about 2,800 times per second, almost three complete passes for every poll your computer
+makes over USB. On average, scanning adds roughly 0.2 milliseconds to a keypress.
 
 ## License
 

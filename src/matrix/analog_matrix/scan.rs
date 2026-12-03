@@ -197,7 +197,7 @@ async fn publish(col: usize, reported: &mut u8, mask: u8) {
 ///
 /// The poll runs once per pass instead of once per column: that keeps the
 /// `Watch`'s critical-section lock off the per-column budget and delays
-/// suspend detection by at most one pass (~1.1 ms), which is noise against
+/// suspend detection by at most one pass (~0.36 ms), which is noise against
 /// the multi-millisecond USB suspend timeline.
 ///
 /// Double-buffered: the first poll of [`ConfiguredSequence::read`] inside
