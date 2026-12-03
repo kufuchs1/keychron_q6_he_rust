@@ -238,7 +238,7 @@ async fn main(spawner: Spawner) {
     // by-value arguments twice in its future, which for the matrix (its key
     // state is several kilobytes) would cost about 6 KB of RAM.
     static MATRIX: StaticCell<AnalogHallMatrix> = StaticCell::new();
-    if let Ok(token) = matrix_task(MATRIX.init(matrix)) {
+    if let Ok(token) = matrix_task(MATRIX.init(matrix), spawner) {
         spawner.spawn(token);
     }
     static KEYBOARD: StaticCell<Keyboard> = StaticCell::new();
@@ -292,10 +292,10 @@ async fn keyboard_task(keyboard: &'static mut Keyboard) -> ! { keyboard.run().aw
 #[embassy_executor::task]
 async fn layer_toggle_task(layer_toggle: &'static mut LayerToggle<'static>) -> ! { layer_toggle.run().await }
 
-/// Hall matrix task: calibration, then the scan loop and the calibration
-/// store.
+/// Hall matrix task: calibration, then the scan loop. Spawns the
+/// calibration store task once the calibration is loaded.
 #[embassy_executor::task]
-async fn matrix_task(matrix: &'static mut AnalogHallMatrix) -> ! { matrix.run().await }
+async fn matrix_task(matrix: &'static mut AnalogHallMatrix, spawner: Spawner) -> ! { matrix.run(spawner).await }
 
 /// USB lifecycle task: suspend/resume state and the STOP-mode guard.
 #[embassy_executor::task]

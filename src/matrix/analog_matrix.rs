@@ -16,18 +16,15 @@ use crate::{
     eeprom::Ft24c64,
     layout::{COL, ROW},
     matrix::{
-        analog_matrix::types::KeyEntry,
-        calib_store::{self, CALIB_BUF_LEN, SLOT_ADDRS, SlotImages, Slots, try_deserialize},
+        analog_matrix::{calibration::StoreState, types::KeyEntry},
+        calib_store::{self, CALIB_BUF_LEN, SLOT_ADDRS, Slots, try_deserialize},
         hc164_cols::Hc164Cols,
     },
     usb_state::USB_ACTIVE,
 };
 use core::{array::from_fn, future::pending, mem::swap};
-use embassy_futures::{
-    join::join,
-    select::{Either, select},
-    yield_now,
-};
+use embassy_executor::Spawner;
+use embassy_futures::{join::join, yield_now};
 use embassy_stm32::{
     Peri,
     adc::{Adc, ConfiguredSequence, SampleTime},
@@ -40,6 +37,7 @@ use embassy_stm32::{
     peripherals::{ADC1, DMA2_CH0},
 };
 use embassy_time::{Duration, Timer};
+use static_cell::ConstStaticCell;
 pub use types::HallCfg;
 
 /// The boot reads of the calibration block, tried in order until one
@@ -175,12 +173,27 @@ impl AnalogHallMatrix {
         Self { adc_part, cfg, cols, crc, eeprom, keys: from_fn(|_| from_fn(|_| KeyEntry::default())), power, wake }
     }
 
-    /// Calibrate (from EEPROM or with the guided first-boot flow), then scan
-    /// forever.
-    pub async fn run(&mut self) -> ! {
-        // What each slot holds, read into here at boot and kept up to date by
-        // every verified write, so rewrites only send the changed pages.
-        let mut images = SlotImages::UNKNOWN;
+    /// Calibrate (from EEPROM or with the guided first-boot flow), then hand
+    /// the calibration store to its own task and scan forever.
+    pub async fn run(&'static mut self, spawner: Spawner) -> ! {
+        /// The store's session state: written by the boot code below, then
+        /// owned by [`calib_store_task`].
+        static STORE_STATE: ConstStaticCell<StoreState> = ConstStaticCell::new(StoreState::EMPTY);
+
+        let adc_part = &mut self.adc_part;
+        let cfg = self.cfg;
+        let cols = &mut self.cols;
+        let crc = &mut self.crc;
+        let eeprom = &mut self.eeprom;
+        let keys = &mut self.keys;
+        let (Some(store), Some(mut usb)) = (STORE_STATE.try_take(), USB_ACTIVE.receiver()) else {
+            loop {
+                pending::<()>().await;
+            }
+        };
+        let block = &mut store.block;
+        let images = &mut store.images;
+        let slots = &mut store.slots;
 
         // Read both calibration slots and load the newer valid one; a slot
         // with a torn write (power lost mid-write) fails its CRC and is
@@ -189,28 +202,24 @@ impl AnalogHallMatrix {
         // neither slot validates, which a transfer disturbed on the bus can
         // also produce. `try_deserialize` validates the whole block before
         // touching `keys`, so a failed attempt changes nothing.
-        let mut slots = Slots::NONE;
         let mut loaded = false;
         for &(polled, wait) in &BOOT_READS {
             Timer::after(wait).await;
             let mut seqs = [None; 2];
             for (slot, (seq, &addr)) in seqs.iter_mut().zip(SLOT_ADDRS.iter()).enumerate() {
                 let Some(slot_buf) = images.buf_mut(slot) else { continue };
-                let read = if polled {
-                    self.eeprom.read_blocking(addr, slot_buf).await
-                } else {
-                    self.eeprom.read(addr, slot_buf).await
-                };
+                let read =
+                    if polled { eeprom.read_blocking(addr, slot_buf).await } else { eeprom.read(addr, slot_buf).await };
                 if read.is_ok() {
-                    *seq = calib_store::block_seq(slot_buf, &mut self.crc);
+                    *seq = calib_store::block_seq(slot_buf, crc);
                 }
             }
             if let Some((slot, seq)) = calib_store::pick_slot(seqs)
                 && let Some(slot_buf) = images.buf_mut(slot)
-                && try_deserialize(slot_buf, &mut self.keys, &mut self.crc)
+                && try_deserialize(slot_buf, keys, crc)
             {
                 images.mark_known(slot);
-                slots = Slots::loaded(slot, seq);
+                *slots = Slots::loaded(slot, seq);
                 loaded = true;
                 break;
             }
@@ -221,72 +230,42 @@ impl AnalogHallMatrix {
         // before `scan::run` takes over `adc_part` to build and tear down its
         // own sequences around each suspend.
         {
-            let mut seq = self.adc_part.configure_sequence();
+            let mut seq = adc_part.configure_sequence();
+            let mut storage = calibration::Storage { crc, eeprom, images, slots };
             if loaded {
                 // Re-measure the resting point on every boot, as stock does:
                 // the stored zero is only replaced when it moved by more than
                 // the hysteresis, and the change is written back when every
                 // key was cleanly at rest.
-                let means =
-                    calibration::measure_zero_raw(&mut self.cols, &mut seq, &mut buf, self.cfg.calib_passes).await;
-                if calibration::apply_boot_zero(&mut self.keys, &means) {
+                let means = calibration::measure_zero_raw(cols, &mut seq, &mut buf, cfg.calib_passes).await;
+                if calibration::apply_boot_zero(keys, &means) {
                     // A failed write is retried on the next boot, which
                     // measures the same change again.
-                    let mut storage = calibration::Storage {
-                        crc:    &mut self.crc,
-                        eeprom: &mut self.eeprom,
-                        images: &mut images,
-                        slots:  &mut slots,
-                    };
-                    let _stored = calibration::store_calib(&mut storage, &self.keys, false).await;
+                    let _stored = calibration::store_calib(&mut storage, keys, false).await;
                 }
             } else {
-                calibration::run_first_boot_calib(
-                    &mut self.cols,
-                    &mut seq,
-                    &mut buf,
-                    self.cfg,
-                    &mut self.keys,
-                    &mut calibration::Storage {
-                        crc:    &mut self.crc,
-                        eeprom: &mut self.eeprom,
-                        images: &mut images,
-                        slots:  &mut slots,
-                    },
-                )
-                .await;
+                calibration::run_first_boot_calib(cols, &mut seq, &mut buf, cfg, keys, &mut storage).await;
             }
         }
 
-        let Some(mut usb) = USB_ACTIVE.receiver() else {
-            loop {
-                pending::<()>().await;
-            }
-        };
         // The stored calibration of this session, patched and rewritten by
         // the store task whenever the auto-calibrator updates a key.
-        let mut block = [0_u8; CALIB_BUF_LEN];
-        calib_store::serialize(&self.keys, 0, &mut block, &mut self.crc);
-        let scan = scan::run(
-            &mut self.cols,
-            &mut self.keys,
-            &mut self.adc_part,
-            &mut self.power,
-            &mut self.wake,
-            &mut usb,
-            self.cfg,
-        );
-        let mut storage = calibration::Storage {
-            crc:    &mut self.crc,
-            eeprom: &mut self.eeprom,
-            images: &mut images,
-            slots:  &mut slots,
-        };
-        let store = calibration::run_calib_store(&mut storage, &mut block);
-        match select(scan, store).await {
-            Either::First(never) | Either::Second(never) => never,
+        calib_store::serialize(keys, 0, block, crc);
+        if let Ok(token) = calib_store_task(calibration::Storage { crc, eeprom, images, slots }, block) {
+            spawner.spawn(token);
         }
+        scan::run(cols, keys, adc_part, &mut self.power, &mut self.wake, &mut usb, cfg).await
     }
+}
+
+/// Calibration store task: writes the auto-calibrator's updates to the
+/// EEPROM, apart from the scan so neither polls the other.
+#[embassy_executor::task]
+async fn calib_store_task(
+    storage: calibration::Storage<'static, 'static>,
+    block: &'static mut [u8; CALIB_BUF_LEN],
+) -> ! {
+    calibration::run_calib_store(storage, block).await
 }
 
 /// Run one full matrix pass: for each column, yield to the executor (doubling
