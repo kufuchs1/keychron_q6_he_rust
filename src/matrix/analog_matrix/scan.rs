@@ -7,7 +7,9 @@
 //! The loop is double-buffered (pipelined): while the ADC+DMA converts the
 //! currently selected column, the CPU processes the previous column's
 //! readings in `process_column`, hiding the per-column processing window
-//! behind the DMA transfer that dominates the per-column budget.
+//! behind the DMA transfer. Before each conversion the column gets its
+//! settle time on a timer ([`Hc164Cols::settled`]), so the executor runs
+//! other tasks or sleeps instead of spinning.
 //! `process_column` is synchronous and only updates key state. A column whose
 //! pressed set changed is re-selected and re-read twice before the change is
 //! published (stock bounce re-check), so the per-key loop carries no await
@@ -37,7 +39,6 @@ use core::{
 use embassy_futures::{
     join::join,
     select::{Either, select},
-    yield_now,
 };
 use embassy_stm32::{adc::ConfiguredSequence, exti::ExtiInput, gpio::Output, mode::Async, pac::adc};
 use embassy_time::{Duration, Timer};
@@ -196,15 +197,16 @@ async fn publish(col: usize, reported: &mut u8, mask: u8) {
 ///
 /// The poll runs once per pass instead of once per column: that keeps the
 /// `Watch`'s critical-section lock off the per-column budget and delays
-/// suspend detection by at most one pass (~300 µs), which is noise against
+/// suspend detection by at most one pass (~1.1 ms), which is noise against
 /// the multi-millisecond USB suspend timeline.
 ///
 /// Double-buffered: the first poll of [`ConfiguredSequence::read`] inside
 /// [`join`] arms the DMA transfer and starts the ADC sequence, then the
 /// previous column's readings are processed on the CPU while the conversion
 /// proceeds in hardware. This hides the per-column processing window behind
-/// the DMA transfer, which development benchmarks measured dominating the
-/// per-column budget (~9.8 µs DMA versus ~3.5 µs processing).
+/// the DMA transfer (development benchmarks measured ~9.8 µs DMA versus
+/// ~3.5 µs processing), so a column costs its settle time plus one
+/// conversion.
 ///
 /// When a processed column's pressed set differs from what was last
 /// reported, [`bounce_recheck`] re-selects it and reads it again before the
@@ -230,8 +232,7 @@ async fn active_scan(
         }
         cols.reset();
         for col in 0..COL {
-            // Column settle delay; also the executor yield point.
-            yield_now().await;
+            cols.settled().await;
             scan_timing(true);
             join(seq.read(buf), async {
                 if let Some(done_col) = prev_col {
@@ -275,7 +276,7 @@ async fn bounce_recheck(
 ) -> bool {
     cols.select_column(col);
     for _ in 0..BOUNCE_RECHECKS {
-        yield_now().await;
+        cols.settled().await;
         seq.read(buf).await;
         process_column(keys, buf, col, tuning);
         if keys.get(col).map_or(0, pressed_mask) != first {

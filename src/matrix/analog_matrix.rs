@@ -24,7 +24,7 @@ use crate::{
 };
 use core::{array::from_fn, future::pending, mem::swap};
 use embassy_executor::Spawner;
-use embassy_futures::{join::join, yield_now};
+use embassy_futures::join::join;
 use embassy_stm32::{
     Peri,
     adc::{Adc, ConfiguredSequence, SampleTime},
@@ -268,10 +268,9 @@ async fn calib_store_task(
     calibration::run_calib_store(storage, block).await
 }
 
-/// Run one full matrix pass: for each column, yield to the executor (doubling
-/// as the column settle delay), read all row ADCs, advance the HC164
-/// walking-one, and hand the readings to `on_col` together with the column
-/// index.
+/// Run one full matrix pass: for each column, wait for it to settle (see
+/// [`Hc164Cols::settled`]), read all row ADCs, advance the HC164 walking-one,
+/// and hand the readings to `on_col` together with the column index.
 ///
 /// Pipelined like the full-rate scan loop (`scan::active_scan`): while a
 /// column converts, `on_col` runs on the previous column's readings, and the
@@ -292,7 +291,7 @@ async fn scan_pass<F>(
     let mut prev = [0_u16; ROW];
     cols.reset();
     for col in 0..COL {
-        yield_now().await;
+        cols.settled().await;
         join(seq.read(buf), async {
             if let Some(done_col) = col.checked_sub(1) {
                 on_col(done_col, &prev);

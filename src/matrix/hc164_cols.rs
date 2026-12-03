@@ -1,5 +1,13 @@
 use cortex_m::asm::delay;
 use embassy_stm32::gpio::{Flex, Pull, Speed};
+use embassy_time::{Duration, Instant, Timer};
+
+/// Time a newly selected column gets before its rows are converted, so the
+/// hall sensors' outputs and the row lines have settled on the new column.
+///
+/// The stock firmware busy-waits 40 µs after every column select; this waits
+/// the same time on a timer instead, leaving the CPU to other tasks.
+const COLUMN_SETTLE: Duration = Duration::from_micros(40);
 
 /// Minimum spacing between HC164 control-line edges, in CPU cycles (at least
 /// 95 ns at 84 MHz).
@@ -15,7 +23,8 @@ const EDGE_SPACING_CYCLES: u32 = 8;
 /// calibration passes and the hot scan loop rely on:
 ///
 /// 1. [`Hc164Cols::reset`] once before the pass, leaving column 0 selected.
-/// 2. Read the rows for the selected column (after a settle delay).
+/// 2. Wait for [`Hc164Cols::settled`], then read the rows for the selected
+///    column.
 /// 3. [`Hc164Cols::advance`] once after each read to select the next column.
 ///
 /// After `COL - 1` advances the walking-one has moved past the last column;
@@ -24,11 +33,13 @@ const EDGE_SPACING_CYCLES: u32 = 8;
 /// the remainder of the pass.
 pub struct Hc164Cols<'peripherals> {
     /// Clock input (`CP`) for shifting data into the register.
-    cp: Flex<'peripherals>,
+    cp:         Flex<'peripherals>,
     /// Serial data input (`DS`) for the shift register.
-    ds: Flex<'peripherals>,
+    ds:         Flex<'peripherals>,
     /// Master reset (`MR`) input for clearing the register.
-    mr: Flex<'peripherals>,
+    mr:         Flex<'peripherals>,
+    /// When the column selected last has settled (see [`COLUMN_SETTLE`]).
+    settled_at: Instant,
 }
 
 impl<'peripherals> Hc164Cols<'peripherals> {
@@ -37,6 +48,7 @@ impl<'peripherals> Hc164Cols<'peripherals> {
     #[inline]
     pub fn advance(&mut self) {
         self.cp.set_high();
+        self.settled_at = Instant::now().saturating_add(COLUMN_SETTLE);
         delay(EDGE_SPACING_CYCLES);
         self.cp.set_low();
     }
@@ -62,7 +74,7 @@ impl<'peripherals> Hc164Cols<'peripherals> {
         ds.set_low();
         cp.set_low();
         mr.set_low();
-        Self { cp, ds, mr }
+        Self { cp, ds, mr, settled_at: Instant::MIN }
     }
 
     /// Reset the register and clock in the walking-one at position 0.
@@ -107,4 +119,13 @@ impl<'peripherals> Hc164Cols<'peripherals> {
         self.cp.set_as_input(Pull::Down);
         self.mr.set_as_input(Pull::Down);
     }
+
+    /// Wait until the selected column has settled: [`COLUMN_SETTLE`] after the
+    /// last [`Hc164Cols::advance`] (which [`Hc164Cols::reset`] and
+    /// [`Hc164Cols::select_column`] end with). A timer wait, so the executor
+    /// runs other tasks or sleeps meanwhile; it always yields once, even when
+    /// the column settled already, which makes it the scan's executor yield
+    /// point too.
+    #[inline]
+    pub async fn settled(&self) { Timer::at(self.settled_at).await; }
 }
