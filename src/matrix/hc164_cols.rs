@@ -76,6 +76,18 @@ impl<'peripherals> Hc164Cols<'peripherals> {
         self.ds.set_low();
     }
 
+    /// Select column `col` directly: reset to column 0, then advance `col`
+    /// times. Used to go back to an earlier column for the scan's bounce
+    /// re-check; `col` equal to the column count leaves the register in the
+    /// same state as advancing past the last column.
+    #[inline]
+    pub fn select_column(&mut self, col: usize) {
+        self.reset();
+        for _ in 0..col {
+            self.advance();
+        }
+    }
+
     /// Restore the control lines to push-pull outputs after a resume.
     #[inline]
     pub fn set_active(&mut self) {

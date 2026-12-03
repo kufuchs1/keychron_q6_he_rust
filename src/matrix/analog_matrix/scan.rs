@@ -8,18 +8,20 @@
 //! currently selected column, the CPU processes the previous column's
 //! readings in `process_column`, hiding the per-column processing window
 //! behind the DMA transfer that dominates the per-column budget.
-//! `process_column` is synchronous and only *returns* the column's
-//! press/release transitions; they are published once the DMA window
-//! closes, so the per-key loop carries no await points.
+//! `process_column` is synchronous and only updates key state. A column whose
+//! pressed set changed is re-selected and re-read twice before the change is
+//! published (stock bounce re-check), so the per-key loop carries no await
+//! points.
 
 use crate::{
-    board::Q6RowPins,
+    board::{Q6RowPins, scan_timing},
     keyboard::send_key,
     layout::{COL, ROW, valid_readings},
     matrix::{
         analog_matrix::{
             AdcPart,
             KeyMatrix,
+            calibration::{CALIB_UPDATES, CalibUpdate},
             scan_pass,
             types::{HallCfg, KeyEntry, RtTuning, VALID_RAW_MAX, VALID_RAW_MIN, coarse_ms_now},
         },
@@ -29,7 +31,7 @@ use crate::{
     usb_state::{UsbReceiver, wait_active},
 };
 use core::{
-    hint::{cold_path, likely},
+    hint::{cold_path, likely, unlikely},
     mem::swap,
 };
 use embassy_futures::{
@@ -71,92 +73,106 @@ const SUSPEND_CONFIRM_DELAY: Duration = Duration::from_millis(8);
 /// through the rest of the suspend.
 const RESUME_TIMEOUT: Duration = Duration::from_secs(1);
 
-/// A column with no transitions.
-const NO_TRANSITIONS: ColumnTransitions = [None; ROW];
+/// Extra reads of a column whose pressed set changed, before the change is
+/// reported (stock: `ANALOG_DEBOUCE_TIME` 3, i.e. the first read plus two
+/// re-checks). If any re-check disagrees with the first read, the change is
+/// not reported on this pass and is retried on the next.
+const BOUNCE_RECHECKS: u8 = 2;
 
-/// Press/release transitions of one column, indexed by matrix row:
-/// `Some(true)` = pressed, `Some(false)` = released, `None` = unchanged.
-type ColumnTransitions = [Option<bool>; ROW];
+/// Pressed-row masks (bit `row`) last reported to the keyboard task, one per
+/// column. Differs from the key state while a change waits for the bounce
+/// re-check.
+type Reported = [u8; COL];
 
-/// Process one column's ADC readings: noise-gate each populated row, advance
-/// the auto-calibrator, recompute travel, and run the rapid-trigger state
-/// machine. Returns the rows that changed state.
+/// Process one column's ADC readings: advance the auto-calibrator, noise-gate
+/// each populated row, recompute travel, and run the rapid-trigger state
+/// machine, updating each key's `pressed` state.
 ///
 /// `readings` must hold the row readings sampled while `col` was selected.
 /// Columns with no sensors yield nothing from [`valid_readings`] and return
 /// without touching the key-state machine.
 #[optimize(speed)]
-fn process_column(keys: &mut KeyMatrix, readings: &[u16; ROW], col: usize, tuning: RtTuning) -> ColumnTransitions {
-    let mut transitions = NO_TRANSITIONS;
+fn process_column(keys: &mut KeyMatrix, readings: &[u16; ROW], col: usize, tuning: RtTuning) {
     // valid_readings yields exactly the populated sensor positions (one
     // presence check per column instead of one per key); hoist keys[col]
     // out of the inner loop.
-    let Some(key_col) = keys.get_mut(col) else { return transitions };
-    // Timestamp for the auto-calibrator's ~1 s release-time bound, computed
-    // lazily on the first reading that passes the noise gate: in the steady
-    // idle state every reading is gated, so the scan loop pays for no timer
-    // reads at all. One value per column is plenty; the whole column
-    // processes in microseconds.
+    let Some(key_col) = keys.get_mut(col) else { return };
+    // Timestamp for the auto-calibrator's ~1 s release-time bound, read once
+    // per column on its first valid reading. One value per column is plenty;
+    // the whole column processes in microseconds.
     let mut now: Option<u32> = None;
     for (row_u8, raw_reading) in valid_readings(col, readings) {
         let row = usize::from(row_u8);
         let Some(entry) = key_col.get_mut(row) else { continue };
-        if let Some(now_pressed) = step_key(entry, raw_reading, tuning, &mut now)
-            && let Some(slot) = transitions.get_mut(row)
-        {
+        step_key(entry, raw_reading, tuning, &mut now);
+        if unlikely(entry.ac_store_pending) {
             cold_path();
-            *slot = Some(now_pressed);
+            let update = CalibUpdate {
+                full:  entry.entry_full,
+                index: col.saturating_mul(ROW).saturating_add(row),
+                zero:  entry.entry_zero,
+            };
+            entry.ac_store_pending = CALIB_UPDATES.try_send(update).is_err();
         }
     }
-    transitions
 }
 
-/// Feed one raw reading through a key's pipeline and return its press
-/// transition, if any.
+/// The pressed rows of one column as a bit mask (bit `row`).
+fn pressed_mask(key_col: &[KeyEntry; ROW]) -> u8 {
+    key_col.iter().enumerate().fold(0_u8, |mask, (row, key)| if key.pressed { mask | (1_u8 << row) } else { mask })
+}
+
+/// Feed one raw reading through a key's pipeline, updating its `pressed`
+/// state.
 ///
-/// The raw value is clamped to the LUT domain and noise-gated against the
-/// last accepted reading; readings that pass advance the auto-calibrator
-/// (before the travel computation, so a refined calibration applies
-/// immediately), recompute travel, and run the rapid-trigger state machine.
-/// `now` caches the coarse timestamp across the keys of one column.
+/// Same order as the stock firmware's `update_raw_value`: a reading outside
+/// the valid raw window is dropped entirely; every reading inside it advances
+/// the auto-calibrator (which needs the ungated resting readings); only then
+/// is it noise-gated against the last accepted reading, and readings that
+/// pass recompute travel and run the rapid-trigger state machine. `now`
+/// caches the coarse timestamp across the keys of one column.
 #[inline]
 #[optimize(speed)]
-fn step_key(entry: &mut KeyEntry, raw_reading: u16, tuning: RtTuning, now: &mut Option<u32>) -> Option<bool> {
-    let raw = raw_reading.clamp(VALID_RAW_MIN, VALID_RAW_MAX);
+fn step_key(entry: &mut KeyEntry, raw: u16, tuning: RtTuning, now: &mut Option<u32>) {
+    if unlikely(!(VALID_RAW_MIN..=VALID_RAW_MAX).contains(&raw)) {
+        return;
+    }
+
+    // Read the timer only when the auto-calibrator uses it (at most once
+    // per column), so keys at rest cost no timer access.
+    let now_ms = if entry.auto_calib_needs_time(raw) { *now.get_or_insert_with(coarse_ms_now) } else { 0 };
+    entry.auto_calib_step(raw, now_ms);
 
     // Skip if the reading has not changed beyond the noise gate.
-    if likely(entry.last_raw.abs_diff(raw) < tuning.noise_gate) {
-        return None;
+    if likely(entry.last_raw.abs_diff(raw) <= tuning.noise_gate) {
+        return;
     }
 
     // Record the raw value now so that repeated identical readings are
     // filtered by the noise gate even when travel_from later returns None
-    // (uncalibrated or out-of-range position).
+    // (uncalibrated position).
     entry.last_raw = raw;
 
-    entry.auto_calib_step(raw, *now.get_or_insert_with(coarse_ms_now));
-
-    let Some(new_travel) = entry.travel_from(raw) else { return None };
+    let Some(new_travel) = entry.travel_from(raw) else { return };
 
     // After the noise gate, travel often resolves to the same quantized
     // value; skip redundant rapid-trigger work.
     if likely(new_travel == entry.travel) {
-        return None;
+        return;
     }
     entry.travel = new_travel;
-    entry.step_rapid_trigger(new_travel, tuning)
+    let _transition = entry.step_rapid_trigger(new_travel, tuning);
 }
 
-/// Publish a column's transitions to the keyboard task.
-async fn publish(col: usize, transitions: &ColumnTransitions) {
+/// Report the rows of column `col` whose pressed state in `mask` differs from
+/// the `reported` mask, then record `mask` as reported.
+async fn publish(col: usize, reported: &mut u8, mask: u8) {
     // The matrix has 21 columns and 6 rows, so both always fit in a u8.
     let Ok(col_u8) = u8::try_from(col) else { return };
-    for (row, transition) in transitions.iter().enumerate() {
-        if let &Some(pressed) = transition
-            && let Ok(row_u8) = u8::try_from(row)
-        {
-            send_key(row_u8, col_u8, pressed).await;
-        }
+    let changed = *reported ^ mask;
+    *reported = mask;
+    for row_u8 in (0_u8..8).filter(|row| changed & (1_u8 << row) != 0) {
+        send_key(row_u8, col_u8, mask & (1_u8 << row_u8) != 0).await;
     }
 }
 
@@ -188,9 +204,11 @@ async fn publish(col: usize, transitions: &ColumnTransitions) {
 /// previous column's readings are processed on the CPU while the conversion
 /// proceeds in hardware. This hides the per-column processing window behind
 /// the DMA transfer, which development benchmarks measured dominating the
-/// per-column budget (~9.8 µs DMA versus ~3.5 µs processing). Transitions are
-/// published after the transfer completes; the common case (none) costs
-/// nothing.
+/// per-column budget (~9.8 µs DMA versus ~3.5 µs processing).
+///
+/// When a processed column's pressed set differs from what was last
+/// reported, [`bounce_recheck`] re-selects it and reads it again before the
+/// change is published; the common case (no change) costs nothing.
 #[optimize(speed)]
 async fn active_scan(
     cols: &mut Hc164Cols<'_>,
@@ -198,6 +216,7 @@ async fn active_scan(
     seq: &mut ConfiguredSequence<'_, adc::Adc>,
     buf: &mut [u16; ROW],
     usb: &mut UsbReceiver,
+    reported: &mut Reported,
     tuning: RtTuning,
 ) {
     let mut prev = [0_u16; ROW];
@@ -213,23 +232,57 @@ async fn active_scan(
         for col in 0..COL {
             // Column settle delay; also the executor yield point.
             yield_now().await;
-            let mut transitions = NO_TRANSITIONS;
+            scan_timing(true);
             join(seq.read(buf), async {
                 if let Some(done_col) = prev_col {
-                    transitions = process_column(keys, &prev, done_col, tuning);
+                    process_column(keys, &prev, done_col, tuning);
                 }
             })
             .await;
+            scan_timing(false);
             cols.advance();
             swap(buf, &mut prev);
-            if let Some(done_col) = prev_col.replace(col)
-                && transitions != NO_TRANSITIONS
-            {
-                cold_path();
-                publish(done_col, &transitions).await;
+            let Some(done_col) = prev_col.replace(col) else { continue };
+            let Some(slot) = reported.get_mut(done_col) else { continue };
+            let first = keys.get(done_col).map_or(0, pressed_mask);
+            if likely(first == *slot) {
+                continue;
+            }
+            cold_path();
+            // `buf` is free here: `prev` holds the column just converted.
+            let agreed = bounce_recheck(cols, keys, seq, buf, done_col, first, tuning).await;
+            // Back to where the pipeline expects the register: the column
+            // after the one just converted.
+            cols.select_column(col.saturating_add(1));
+            if agreed {
+                publish(done_col, slot, first).await;
             }
         }
     }
+}
+
+/// Re-select column `col` and read it [`BOUNCE_RECHECKS`] more times,
+/// processing each read. Returns whether every re-read left the column's
+/// pressed set equal to `first`. Leaves `col` selected.
+async fn bounce_recheck(
+    cols: &mut Hc164Cols<'_>,
+    keys: &mut KeyMatrix,
+    seq: &mut ConfiguredSequence<'_, adc::Adc>,
+    buf: &mut [u16; ROW],
+    col: usize,
+    first: u8,
+    tuning: RtTuning,
+) -> bool {
+    cols.select_column(col);
+    for _ in 0..BOUNCE_RECHECKS {
+        yield_now().await;
+        seq.read(buf).await;
+        process_column(keys, buf, col, tuning);
+        if keys.get(col).map_or(0, pressed_mask) != first {
+            return false;
+        }
+    }
+    true
 }
 
 /// Confirm a real, sustained press: two absolute-travel checks
@@ -279,6 +332,7 @@ pub(super) async fn run(
     // Scratch buffer for one column's row readings; lives for the whole scan so
     // calibration's own buffer can be dropped before we take over `adc_part`.
     let mut buf = [0_u16; ROW];
+    let mut reported: Reported = [0; COL];
 
     // Hold off scanning until the host first configures the device.
     wait_active(usb).await;
@@ -298,7 +352,7 @@ pub(super) async fn run(
             for _ in 0..SUSPEND_DISCARD_PASSES {
                 scan_pass(cols, &mut seq, &mut buf, |_col, _readings| {}).await;
             }
-            active_scan(cols, keys, &mut seq, &mut buf, usb, tuning).await;
+            active_scan(cols, keys, &mut seq, &mut buf, usb, &mut reported, tuning).await;
         }; // `seq` dropped here: ADC stopped, `adc_part` released.
 
         // Suspended: rail off, HC164 and rows parked low, ADC already stopped.
@@ -308,7 +362,7 @@ pub(super) async fn run(
                 Either::First(()) => break, // host resumed on its own
                 Either::Second(()) => {
                     cold_path();
-                    if wake_check(cols, keys, adc_part, power, &mut buf, tuning).await
+                    if wake_check(cols, keys, adc_part, power, &mut buf, &mut reported, tuning).await
                         && matches!(select(wait_active(usb), Timer::after(RESUME_TIMEOUT)).await, Either::First(()))
                     {
                         break;
@@ -341,6 +395,7 @@ async fn wake_check(
     adc_part: &mut AdcPart,
     power: &mut Output<'_>,
     buf: &mut [u16; ROW],
+    reported: &mut Reported,
     tuning: RtTuning,
 ) -> bool {
     wake_matrix(&mut adc_part.rows, cols, power).await;
@@ -351,18 +406,13 @@ async fn wake_check(
     if !confirmed_press(cols, keys, &mut seq, buf, tuning.act_threshold).await {
         return false;
     }
-    let mut releases = [NO_TRANSITIONS; COL];
-    scan_pass(cols, &mut seq, buf, |col, readings| {
-        let transitions = process_column(keys, readings, col, tuning);
-        if let Some(slot) = releases.get_mut(col) {
-            *slot = transitions.map(|transition| transition.filter(|pressed| !*pressed));
-        }
-    })
-    .await;
-    for (col, column_releases) in releases.iter().enumerate() {
-        if *column_releases != NO_TRANSITIONS {
-            publish(col, column_releases).await;
-        }
+    scan_pass(cols, &mut seq, buf, |col, readings| process_column(keys, readings, col, tuning)).await;
+    for (col, (key_col, slot)) in keys.iter().zip(reported.iter_mut()).enumerate() {
+        // Absorb presses (count them as reported without sending them), so
+        // the publish sends only releases.
+        let mask = pressed_mask(key_col);
+        *slot |= mask;
+        publish(col, slot, mask).await;
     }
     request_remote_wakeup();
     true
@@ -384,12 +434,12 @@ async fn any_key_pressed(
     let mut pressed = false;
     scan_pass(cols, seq, buf, |col, readings| {
         let Some(key_col) = keys.get(col) else { return };
-        pressed |= valid_readings(col, readings).any(|(row_u8, raw_reading)| {
-            let raw = raw_reading.clamp(VALID_RAW_MIN, VALID_RAW_MAX);
-            key_col
-                .get(usize::from(row_u8))
-                .and_then(|entry| entry.travel_from(raw))
-                .is_some_and(|travel| travel >= act_threshold)
+        pressed |= valid_readings(col, readings).any(|(row_u8, raw)| {
+            (VALID_RAW_MIN..=VALID_RAW_MAX).contains(&raw)
+                && key_col
+                    .get(usize::from(row_u8))
+                    .and_then(|entry| entry.travel_from(raw))
+                    .is_some_and(|travel| travel >= act_threshold)
         });
     })
     .await;

@@ -17,13 +17,17 @@ use crate::{
     layout::{COL, ROW},
     matrix::{
         analog_matrix::types::KeyEntry,
-        calib_store::{CALIB_BUF_LEN, EEPROM_BASE_ADDR, try_deserialize},
+        calib_store::{self, CALIB_BUF_LEN, SLOT_ADDRS, SlotImages, Slots, try_deserialize},
         hc164_cols::Hc164Cols,
     },
     usb_state::USB_ACTIVE,
 };
-use core::{array::from_fn, future::pending};
-use embassy_futures::yield_now;
+use core::{array::from_fn, future::pending, mem::swap};
+use embassy_futures::{
+    join::join,
+    select::{Either, select},
+    yield_now,
+};
 use embassy_stm32::{
     Peri,
     adc::{Adc, ConfiguredSequence, SampleTime},
@@ -112,8 +116,9 @@ impl AdcPart {
 /// On first boot (or after EEPROM corruption) the firmware performs a guided
 /// two-phase calibration:
 ///
-/// 1. **Zero-travel pass** - all keys fully released; the firmware averages
-///    `HallCfg::calib_passes` reads per key. Backlight signals amber.
+/// 1. **Zero-travel pass** - all keys fully released; the firmware estimates
+///    each key's resting point from `HallCfg::calib_passes` scans. Backlight
+///    signals amber.
 /// 2. **Full-travel pass** - user presses every key to the bottom within
 ///    `HallCfg::full_calib_duration`; each key must be held for
 ///    [`types::CALIB_HOLD_DURATION_MS`] before it is accepted and its LED turns
@@ -122,13 +127,15 @@ impl AdcPart {
 /// After all keys are accepted a
 /// [`types::CALIB_SETTLE_AFTER_ALL_DONE`]
 /// window continues sampling to capture the true bottom-out ADC. Validated
-/// entries are written to the FT24C64 EEPROM and verified by read-back. On all
-/// subsequent boots only full-travel data is loaded from EEPROM; zero-travel
-/// is re-measured fresh to compensate for temperature drift.
+/// entries (resting and bottom reading per key) are written to the FT24C64
+/// EEPROM and verified by read-back. On every later boot the resting point is
+/// re-measured like the stock firmware does: the stored zero is replaced (and
+/// written back) only when it moved by more than the boot hysteresis.
 ///
-/// During normal operation the auto-calibrator silently refines both zero and
-/// full-travel values on every press/release cycle, keeping the scanner
-/// accurate as the sensor drifts over time without requiring user interaction.
+/// During normal operation the auto-calibrator refines both zero and
+/// full-travel values from complete press/release cycles, with the stock
+/// firmware's thresholds and scoring, keeping the scanner accurate as the
+/// sensor drifts without requiring user interaction.
 pub struct AnalogHallMatrix {
     /// ADC peripherals and channels grouped for split-borrow compatibility.
     adc_part: AdcPart,
@@ -171,22 +178,39 @@ impl AnalogHallMatrix {
     /// Calibrate (from EEPROM or with the guided first-boot flow), then scan
     /// forever.
     pub async fn run(&mut self) -> ! {
-        let mut eeprom_buf = [0_u8; CALIB_BUF_LEN];
+        // What each slot holds, read into here at boot and kept up to date by
+        // every verified write, so rewrites only send the changed pages.
+        let mut images = SlotImages::UNKNOWN;
 
-        // Retry on an I2C failure (the EEPROM driver resets the peripheral
-        // after one, so the next attempt starts clean) or a block that fails
-        // validation (magic, version, CRC), which a transfer disturbed on the
-        // bus can also produce. `try_deserialize` validates the whole block
-        // before touching `keys`, so a failed attempt changes nothing.
+        // Read both calibration slots and load the newer valid one; a slot
+        // with a torn write (power lost mid-write) fails its CRC and is
+        // ignored. Retry on an I2C failure (the EEPROM driver resets the
+        // peripheral after one, so the next attempt starts clean) or when
+        // neither slot validates, which a transfer disturbed on the bus can
+        // also produce. `try_deserialize` validates the whole block before
+        // touching `keys`, so a failed attempt changes nothing.
+        let mut slots = Slots::NONE;
         let mut loaded = false;
         for &(polled, wait) in &BOOT_READS {
             Timer::after(wait).await;
-            let read = if polled {
-                self.eeprom.read_blocking(EEPROM_BASE_ADDR, &mut eeprom_buf).await
-            } else {
-                self.eeprom.read(EEPROM_BASE_ADDR, &mut eeprom_buf).await
-            };
-            if read.is_ok() && try_deserialize(&eeprom_buf, &mut self.keys, &mut self.crc) {
+            let mut seqs = [None; 2];
+            for (slot, (seq, &addr)) in seqs.iter_mut().zip(SLOT_ADDRS.iter()).enumerate() {
+                let Some(slot_buf) = images.buf_mut(slot) else { continue };
+                let read = if polled {
+                    self.eeprom.read_blocking(addr, slot_buf).await
+                } else {
+                    self.eeprom.read(addr, slot_buf).await
+                };
+                if read.is_ok() {
+                    *seq = calib_store::block_seq(slot_buf, &mut self.crc);
+                }
+            }
+            if let Some((slot, seq)) = calib_store::pick_slot(seqs)
+                && let Some(slot_buf) = images.buf_mut(slot)
+                && try_deserialize(slot_buf, &mut self.keys, &mut self.crc)
+            {
+                images.mark_known(slot);
+                slots = Slots::loaded(slot, seq);
                 loaded = true;
                 break;
             }
@@ -199,19 +223,36 @@ impl AnalogHallMatrix {
         {
             let mut seq = self.adc_part.configure_sequence();
             if loaded {
-                // Re-measure zero travel on every boot to compensate for
-                // temperature drift; full-travel data comes from EEPROM.
-                let zero_raw = calibration::calibrate_zero_raw(&mut self.cols, &mut seq, &mut buf, self.cfg).await;
-                calibration::apply_calib(&mut self.keys, &zero_raw);
+                // Re-measure the resting point on every boot, as stock does:
+                // the stored zero is only replaced when it moved by more than
+                // the hysteresis, and the change is written back when every
+                // key was cleanly at rest.
+                let means =
+                    calibration::measure_zero_raw(&mut self.cols, &mut seq, &mut buf, self.cfg.calib_passes).await;
+                if calibration::apply_boot_zero(&mut self.keys, &means) {
+                    // A failed write is retried on the next boot, which
+                    // measures the same change again.
+                    let mut storage = calibration::Storage {
+                        crc:    &mut self.crc,
+                        eeprom: &mut self.eeprom,
+                        images: &mut images,
+                        slots:  &mut slots,
+                    };
+                    let _stored = calibration::store_calib(&mut storage, &self.keys, false).await;
+                }
             } else {
                 calibration::run_first_boot_calib(
                     &mut self.cols,
                     &mut seq,
                     &mut buf,
                     self.cfg,
-                    &mut self.eeprom,
-                    &mut self.crc,
                     &mut self.keys,
+                    &mut calibration::Storage {
+                        crc:    &mut self.crc,
+                        eeprom: &mut self.eeprom,
+                        images: &mut images,
+                        slots:  &mut slots,
+                    },
                 )
                 .await;
             }
@@ -222,7 +263,11 @@ impl AnalogHallMatrix {
                 pending::<()>().await;
             }
         };
-        scan::run(
+        // The stored calibration of this session, patched and rewritten by
+        // the store task whenever the auto-calibrator updates a key.
+        let mut block = [0_u8; CALIB_BUF_LEN];
+        calib_store::serialize(&self.keys, 0, &mut block, &mut self.crc);
+        let scan = scan::run(
             &mut self.cols,
             &mut self.keys,
             &mut self.adc_part,
@@ -230,21 +275,33 @@ impl AnalogHallMatrix {
             &mut self.wake,
             &mut usb,
             self.cfg,
-        )
-        .await
+        );
+        let mut storage = calibration::Storage {
+            crc:    &mut self.crc,
+            eeprom: &mut self.eeprom,
+            images: &mut images,
+            slots:  &mut slots,
+        };
+        let store = calibration::run_calib_store(&mut storage, &mut block);
+        match select(scan, store).await {
+            Either::First(never) | Either::Second(never) => never,
+        }
     }
 }
 
 /// Run one full matrix pass: for each column, yield to the executor (doubling
-/// as the column settle delay), read all row ADCs into `buf`, advance the
-/// HC164 walking-one, and hand the readings to `on_col` together with the
-/// column index.
+/// as the column settle delay), read all row ADCs, advance the HC164
+/// walking-one, and hand the readings to `on_col` together with the column
+/// index.
 ///
-/// Shared by every calibration pass and the sequential suspend/resume passes
-/// in `scan`, so the column-sequencing protocol stays in one place and cannot
-/// drift between them. Only the full-rate scan loop (`scan::active_scan`)
-/// does not use it: it pipelines processing into the DMA window instead of
-/// running it after the read.
+/// Pipelined like the full-rate scan loop (`scan::active_scan`): while a
+/// column converts, `on_col` runs on the previous column's readings, and the
+/// last column is handed over once the pass is done. `buf` is the conversion
+/// buffer; the second buffer lives here.
+///
+/// Shared by every calibration pass and the suspend/resume passes in `scan`,
+/// so the column-sequencing protocol stays in one place and cannot drift
+/// between them.
 async fn scan_pass<F>(
     cols: &mut Hc164Cols<'_>,
     seq: &mut ConfiguredSequence<'_, adc::Adc>,
@@ -253,11 +310,18 @@ async fn scan_pass<F>(
 ) where
     F: FnMut(usize, &[u16; ROW]),
 {
+    let mut prev = [0_u16; ROW];
     cols.reset();
     for col in 0..COL {
         yield_now().await;
-        seq.read(buf).await;
+        join(seq.read(buf), async {
+            if let Some(done_col) = col.checked_sub(1) {
+                on_col(done_col, &prev);
+            }
+        })
+        .await;
         cols.advance();
-        on_col(col, buf);
+        swap(buf, &mut prev);
     }
+    on_col(COL.saturating_sub(1), &prev);
 }

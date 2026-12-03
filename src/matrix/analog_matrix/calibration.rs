@@ -10,10 +10,12 @@
 use super::{KeyMatrix, scan_pass};
 use crate::{
     backlight::processor::{BACKLIGHT_CH, BacklightCmd, CalibPhase},
-    eeprom::Ft24c64,
+    eeprom::{Ft24c64, PAGE_SIZE},
     layout::{COL, MATRIX_TO_LED, ROW, VALID_ROWS_BY_COL, valid_readings},
     matrix::{
         analog_matrix::types::{
+            BOOT_ZERO_MAX,
+            BOOT_ZERO_MIN,
             CALIB_HOLD_DURATION_MS,
             CALIB_PRESS_THRESHOLD,
             CALIB_SETTLE_AFTER_ALL_DONE,
@@ -26,25 +28,54 @@ use crate::{
             resting_zero,
             zero_plausible,
         },
-        calib_store::{self, CALIB_BUF_LEN, EEPROM_BASE_ADDR},
+        calib_store::{self, ALL_PAGES, BLOCK_PAGES, CALIB_BUF_LEN, SLOT_ADDRS, SlotImages, Slots},
         hc164_cols::Hc164Cols,
     },
 };
 use core::hint::{likely, unlikely};
 use embassy_stm32::{adc::ConfiguredSequence, crc::Crc, i2c::mode::Master, pac::adc};
+use embassy_sync::{blocking_mutex::raw::CriticalSectionRawMutex, channel::Channel};
 use embassy_time::{Duration, Instant};
 
 /// Scans discarded at the start of the boot zero measurement, as in the
 /// stock firmware: the first readings after power-up are unreliable.
 const ZERO_DISCARD_PASSES: u8 = 5;
 
+/// Auto-calibration results waiting for [`run_calib_store`]. A full channel
+/// only delays an update: the key keeps it pending and retries.
+pub(super) static CALIB_UPDATES: Channel<CriticalSectionRawMutex, CalibUpdate, 8> = Channel::new();
+
+/// The calibration storage: the EEPROM, the CRC unit for the block checksum
+/// and which of the two slots holds the current calibration.
+pub(super) struct Storage<'borrow, 'peripherals> {
+    /// CRC unit for the block checksum.
+    pub crc:    &'borrow mut Crc<'peripherals>,
+    /// The EEPROM holding both slots.
+    pub eeprom: &'borrow mut Ft24c64<'peripherals, Master>,
+    /// What each slot is known to hold.
+    pub images: &'borrow mut SlotImages,
+    /// Which slot holds the current calibration.
+    pub slots:  &'borrow mut Slots,
+}
+
+/// An auto-calibration result that became the stored calibration of one key
+/// and has to be written to the EEPROM.
+pub(super) struct CalibUpdate {
+    /// Full-travel reading to store.
+    pub full:  u16,
+    /// Column-major key index (`col * ROW + row`), as serialized.
+    pub index: usize,
+    /// Resting reading to store.
+    pub zero:  u16,
+}
+
 /// Recompute the hot-path calibration fields
-/// for every key from the freshly measured zero-travel readings in
-/// `zero_raw`, using the full-travel value stored in each
+/// for every key from the zero-travel readings in `zero_raw`, using the
+/// full-travel value stored in each
 /// [`KeyEntry::entry_full`](super::types::KeyEntry::entry_full).
 ///
-/// Called after EEPROM load and after first-boot calibration to make the
-/// scan loop hot path purely arithmetic.
+/// Used after first-boot calibration to make the scan loop hot path purely
+/// arithmetic.
 pub(super) fn apply_calib(keys: &mut KeyMatrix, zero_raw: &[[u16; COL]; ROW]) {
     for (col, key_col) in keys.iter_mut().enumerate() {
         for (key, zero_row) in key_col.iter_mut().zip(zero_raw.iter()) {
@@ -55,29 +86,51 @@ pub(super) fn apply_calib(keys: &mut KeyMatrix, zero_raw: &[[u16; COL]; ROW]) {
     }
 }
 
-/// Measure every key's zero-travel (resting) ADC value over
-/// `cfg.calib_passes` full-matrix scans.
+/// Apply the boot zero pass (`means`, see [`measure_zero_raw`]) to every key
+/// with a sensor, the way the stock firmware does (see
+/// [`KeyEntry::apply_boot_zero`](super::types::KeyEntry::apply_boot_zero)).
+///
+/// Returns whether the stored calibration should be written back: as in
+/// stock, only when a key's resting point is stored for the first time and
+/// every sensor's average was inside the boot resting window (no key held,
+/// none out of range). Later moves of the zero only change the live
+/// calibration for this session.
+pub(super) fn apply_boot_zero(keys: &mut KeyMatrix, means: &[[u16; COL]; ROW]) -> bool {
+    let mut changed = false;
+    let mut all_in_window = true;
+    for (col_idx, valid) in VALID_ROWS_BY_COL.iter().enumerate() {
+        for &row_u8 in valid.valid_rows() {
+            let row = usize::from(row_u8);
+            let Some(&mean) = means.get(row).and_then(|means_row| means_row.get(col_idx)) else { continue };
+            let Some(key) = keys.get_mut(col_idx).and_then(|key_col| key_col.get_mut(row)) else { continue };
+            changed |= key.apply_boot_zero(mean);
+            all_in_window &= (BOOT_ZERO_MIN..=BOOT_ZERO_MAX).contains(&mean);
+        }
+    }
+    changed && all_in_window
+}
+
+/// Measure every key's resting ADC value over `passes` full-matrix scans.
 ///
 /// All keys should be fully released during this pass. The first
 /// [`ZERO_DISCARD_PASSES`] scans after the sequence starts are discarded
 /// (the first readings after power-up are unreliable). Each key's samples go
 /// through a [`ZeroEstimator`], which ignores outliers and keys touched for
-/// part of the window. The result is reduced by [`ZERO_TRAVEL_DEAD_ZONE`] so
-/// that the resting position sits cleanly below the measured value,
-/// preventing ADC noise from producing spurious non-zero travel readings,
-/// and then goes through [`resting_zero`], so a key held for the whole pass
-/// falls back to the reference while dead sensors stay implausible.
-pub(super) async fn calibrate_zero_raw(
+/// part of the window; stock uses a plain average of 8 scans instead. The
+/// dead zone, the resting window and the held-key handling are applied by the
+/// callers. A key without samples (`passes == 0`) reads as
+/// [`REF_ZERO_TRAVEL`].
+pub(super) async fn measure_zero_raw(
     cols: &mut Hc164Cols<'_>,
     seq: &mut ConfiguredSequence<'_, adc::Adc>,
     buf: &mut [u16; ROW],
-    cfg: HallCfg,
+    passes: u32,
 ) -> [[u16; COL]; ROW] {
     for _ in 0..ZERO_DISCARD_PASSES {
         scan_pass(cols, seq, buf, |_col, _readings| {}).await;
     }
     let mut estimators = [[ZeroEstimator::NEW; COL]; ROW];
-    for _ in 0..cfg.calib_passes {
+    for _ in 0..passes {
         scan_pass(cols, seq, buf, |col, readings| {
             for (est_row, &raw) in estimators.iter_mut().zip(readings.iter()) {
                 if let Some(est) = est_row.get_mut(col) {
@@ -87,18 +140,127 @@ pub(super) async fn calibrate_zero_raw(
         })
         .await;
     }
+    estimators.map(|est_row| est_row.map(|est| est.finish().unwrap_or(REF_ZERO_TRAVEL)))
+}
 
-    let mut result = [[REF_ZERO_TRAVEL; COL]; ROW];
-    for (res_row, est_row) in result.iter_mut().zip(estimators.iter()) {
-        for (res, est) in res_row.iter_mut().zip(est_row.iter()) {
-            // Leave the REF_ZERO_TRAVEL initializer in place without samples
-            // (calib_passes == 0).
-            if let Some(rest) = est.finish() {
-                *res = resting_zero(rest.saturating_sub(ZERO_TRAVEL_DEAD_ZONE));
+/// Write auto-calibration results to the EEPROM as they arrive, like the stock
+/// firmware does, concurrently with the scan loop so the I2C transfers never
+/// stall scanning.
+///
+/// `block` must hold the serialized calibration of the current session. Every
+/// queued update patches its key's entry (updates that arrive during a write
+/// are coalesced into the next one), and the block is written with the next
+/// sequence number to the slot that does not hold the current calibration
+/// (see [`Slots`] and [`write_slot`]), so a power loss mid-write leaves the
+/// previous block intact. A failed write is retried with the next update.
+/// Nothing is written while no valid calibration is stored.
+pub(super) async fn run_calib_store(storage: &mut Storage<'_, '_>, block: &mut [u8; CALIB_BUF_LEN]) -> ! {
+    loop {
+        let first = CALIB_UPDATES.receive().await;
+        let mut patched = calib_store::set_entry(block, first.index, first.zero, first.full);
+        while let Ok(update) = CALIB_UPDATES.try_receive() {
+            patched |= calib_store::set_entry(block, update.index, update.zero, update.full);
+        }
+        // A session running on defaults (no slot could be read and the
+        // first-boot calibration stored nothing) must not write: either slot
+        // may still hold a good calibration that was only unreadable.
+        if patched && storage.slots.has_current() {
+            let (slot, seq) = storage.slots.next();
+            calib_store::seal(block, seq, storage.crc);
+            if write_slot(storage.eeprom, storage.images, slot, block).await {
+                storage.slots.commit(slot, seq);
             }
         }
     }
-    result
+}
+
+/// Serialize `keys` into the calibration block, write it to the slot that does
+/// not hold the current calibration (see [`Slots`]) and verify it by reading
+/// it back. Returns whether the verified write succeeded; only then does the
+/// written slot become the current one.
+///
+/// With `erase` the whole device is blanked first (first-boot calibration,
+/// which takes about a second), so no older block in the other slot can
+/// outrank the new one; the boot write-back only writes its slot.
+pub(super) async fn store_calib(storage: &mut Storage<'_, '_>, keys: &KeyMatrix, erase: bool) -> bool {
+    if erase {
+        *storage.slots = Slots::NONE;
+        storage.images.forget(0);
+        storage.images.forget(1);
+    }
+    let (slot, seq) = storage.slots.next();
+    let mut eeprom_buf = [0_u8; CALIB_BUF_LEN];
+    calib_store::serialize(keys, seq, &mut eeprom_buf, storage.crc);
+    let verified = (!erase || storage.eeprom.erase().await.is_ok())
+        && write_slot(storage.eeprom, storage.images, slot, &eeprom_buf).await;
+    if verified {
+        storage.slots.commit(slot, seq);
+    }
+    verified
+}
+
+/// Verify that `slot` holds `block` by reading it back into the slot's image,
+/// which becomes known on a match.
+async fn verify_slot(
+    eeprom: &mut Ft24c64<'_, Master>,
+    images: &mut SlotImages,
+    slot: usize,
+    block: &[u8; CALIB_BUF_LEN],
+) -> bool {
+    let Some(&addr) = SLOT_ADDRS.get(slot) else { return false };
+    let Some(readback) = images.readback_buf(slot, block) else { return false };
+    eeprom.read(addr, readback).await.is_ok() && images.confirm(slot, block)
+}
+
+/// Write the pages of `block` selected by `pages` (bit `i` for bytes `32 i ..`)
+/// to `slot`, each run of consecutive pages in one write.
+async fn write_pages(eeprom: &mut Ft24c64<'_, Master>, slot: usize, block: &[u8; CALIB_BUF_LEN], pages: u32) -> bool {
+    let Some(&addr) = SLOT_ADDRS.get(slot) else { return false };
+    let mut page = 0_usize;
+    while page < BLOCK_PAGES {
+        let selected =
+            |index: usize| u32::try_from(index).is_ok_and(|bit| pages.checked_shr(bit).unwrap_or(0) & 1 != 0);
+        if !selected(page) {
+            page = page.saturating_add(1);
+            continue;
+        }
+        let mut end = page.saturating_add(1);
+        while end < BLOCK_PAGES && selected(end) {
+            end = end.saturating_add(1);
+        }
+        let start = page.saturating_mul(PAGE_SIZE);
+        let stop = end.saturating_mul(PAGE_SIZE).min(CALIB_BUF_LEN);
+        let (Some(chunk), Ok(offset)) = (block.get(start..stop), u16::try_from(start)) else { return false };
+        if eeprom.write(addr.saturating_add(offset), chunk).await.is_err() {
+            return false;
+        }
+        page = end;
+    }
+    true
+}
+
+/// Write `block` to `slot` and verify it by reading it back. Returns whether
+/// the slot now holds `block`.
+///
+/// Only the pages that differ from what the slot is known to hold are written
+/// ([`SlotImages::dirty_pages`]; every page when its content is unknown). The
+/// slot is not the current one, so a torn write only invalidates it. If the
+/// read-back does not match after a partial write, the whole block is written
+/// and verified once more.
+async fn write_slot(
+    eeprom: &mut Ft24c64<'_, Master>,
+    images: &mut SlotImages,
+    slot: usize,
+    block: &[u8; CALIB_BUF_LEN],
+) -> bool {
+    let pages = images.dirty_pages(slot, block);
+    images.forget(slot);
+    if write_pages(eeprom, slot, block, pages).await && verify_slot(eeprom, images, slot, block).await {
+        return true;
+    }
+    pages != ALL_PAGES
+        && write_pages(eeprom, slot, block, ALL_PAGES).await
+        && verify_slot(eeprom, images, slot, block).await
 }
 
 /// Count sensor positions that both have a physical hall element and a
@@ -152,14 +314,15 @@ pub(super) async fn run_first_boot_calib(
     seq: &mut ConfiguredSequence<'_, adc::Adc>,
     buf: &mut [u16; ROW],
     cfg: HallCfg,
-    eeprom: &mut Ft24c64<'_, Master>,
-    crc: &mut Crc<'_>,
     keys: &mut KeyMatrix,
+    storage: &mut Storage<'_, '_>,
 ) {
-    let mut eeprom_buf = [0_u8; CALIB_BUF_LEN];
-
     BACKLIGHT_CH.sender().send(BacklightCmd::CalibPhase(CalibPhase::Zero)).await;
-    let zero_raw = calibrate_zero_raw(cols, seq, buf, cfg).await;
+    let means = measure_zero_raw(cols, seq, buf, cfg.calib_passes).await;
+    // Dead zone below the average; a key held during the pass falls back to
+    // the reference while dead sensors stay implausible.
+    let zero_raw =
+        means.map(|means_row| means_row.map(|mean| resting_zero(mean.saturating_sub(ZERO_TRAVEL_DEAD_ZONE))));
 
     BACKLIGHT_CH.sender().send(BacklightCmd::CalibPhase(CalibPhase::Full)).await;
     let (full_raw, accepted) = sample_full_raw(cols, seq, buf, cfg, &zero_raw).await;
@@ -171,7 +334,11 @@ pub(super) async fn run_first_boot_calib(
         for (row, key) in key_col.iter_mut().enumerate() {
             let zero = zero_raw.get(row).and_then(|row_slice| row_slice.get(col)).copied().unwrap_or(REF_ZERO_TRAVEL);
             let seen_min = full_raw.get(row).and_then(|row_slice| row_slice.get(col)).copied().unwrap_or(u16::MAX);
+            let mean = means.get(row).and_then(|row_slice| row_slice.get(col)).copied().unwrap_or(0);
             key.entry_full = entry_full_from(zero, seen_min);
+            // Store the resting point only when it was measured cleanly
+            // inside the boot window; otherwise the next boot measures it.
+            key.entry_zero = if (BOOT_ZERO_MIN..=BOOT_ZERO_MAX).contains(&mean) { zero } else { 0 };
         }
     }
 
@@ -182,19 +349,7 @@ pub(super) async fn run_first_boot_calib(
         return;
     }
 
-    calib_store::serialize(keys, &mut eeprom_buf, crc);
-
-    // Verify by reading back into a separate buffer and comparing it byte
-    // for byte with what was written, so the check cannot pass on bytes the
-    // read never delivered. The read-back buffer starts as the bitwise
-    // inverse of the block, so every byte must actually be overwritten.
-    let mut readback = eeprom_buf.map(|byte| !byte);
-    let verified = eeprom.erase().await.is_ok()
-        && eeprom.write(EEPROM_BASE_ADDR, &eeprom_buf).await.is_ok()
-        && eeprom.read(EEPROM_BASE_ADDR, &mut readback).await.is_ok()
-        && readback == eeprom_buf;
-
-    if !verified {
+    if !store_calib(storage, keys, true).await {
         // Signal amber so the user knows calibration will repeat on the
         // next boot.
         BACKLIGHT_CH.sender().send(BacklightCmd::CalibPhase(CalibPhase::Zero)).await;

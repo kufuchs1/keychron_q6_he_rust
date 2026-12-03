@@ -43,14 +43,23 @@ const DEVICE_ADDR: u8 = 0x51;
 /// driver can bounds-check their block layouts at compile time.
 pub const EEPROM_SIZE: usize = 8192;
 /// Page write size in bytes per the FT24C64 datasheet.
-const PAGE_SIZE: usize = 32;
+pub const PAGE_SIZE: usize = 32;
 /// Number of successive I²C acknowledgement polls during page writes.
 const READY_POLL_ATTEMPTS: u8 = 255;
+/// Time after a page write before the first acknowledgement poll.
+///
+/// The FT24C64's self-timed write cycle takes up to 5 ms, during which every
+/// poll is an I²C transfer the chip does not acknowledge; waiting most of it on
+/// a timer keeps the bus and the I²C interrupts quiet instead of polling every
+/// few tens of microseconds.
+const WRITE_CYCLE_WAIT: Duration = Duration::from_millis(2);
+/// Delay between acknowledgement polls after [`WRITE_CYCLE_WAIT`].
+const WRITE_POLL_INTERVAL: Duration = Duration::from_micros(200);
 /// Number of successive I²C acknowledgement polls before a read, limited to a
 /// shorter budget to avoid stalling the keyboard for the full write-cycle
 /// window when the device is absent or malfunctioning.
 const READ_POLL_ATTEMPTS: u8 = 20;
-/// Delay between successive I²C acknowledgement polls.
+/// Delay between successive I²C acknowledgement polls before a read.
 const READY_POLL_INTERVAL: Duration = Duration::from_micros(20);
 /// Longest wait for the bus to go idle before a transfer before the bus is
 /// cleared and the peripheral reset. A STOP takes a few microseconds; the
@@ -220,11 +229,11 @@ impl<'peripherals, IM: MasterMode> Ft24c64<'peripherals, IM> {
     /// to wait for the internal write cycle to complete, and on first access
     /// after power-on to wait out the reset delay.
     ///
-    /// Retries up to `max_attempts` times with [`READY_POLL_INTERVAL`]
-    /// between each attempt. Returns `Ok(())` as soon as the device
+    /// Retries up to `max_attempts` times with `interval` between each
+    /// attempt. Returns `Ok(())` as soon as the device
     /// acknowledges, or [`Error`] if it does not become ready within
     /// `max_attempts`.
-    async fn poll_until_ready(&mut self, max_attempts: u8) -> Result<(), Error> {
+    async fn poll_until_ready(&mut self, max_attempts: u8, interval: Duration) -> Result<(), Error> {
         let mut attempts = 0_u8;
         loop {
             if let Err(error) = self.wait_bus_idle().await {
@@ -243,7 +252,7 @@ impl<'peripherals, IM: MasterMode> Ft24c64<'peripherals, IM> {
             if attempts >= max_attempts {
                 return result;
             }
-            Timer::after(READY_POLL_INTERVAL).await;
+            Timer::after(interval).await;
         }
     }
 
@@ -265,7 +274,7 @@ impl<'peripherals, IM: MasterMode> Ft24c64<'peripherals, IM> {
     /// One read, by DMA or (`blocking`) by polling.
     async fn read_with(&mut self, addr: u16, buf: &mut [u8], blocking: bool) -> Result<(), Error> {
         Timer::at(self.ready_at).await;
-        let ready = self.poll_until_ready(READ_POLL_ATTEMPTS).await;
+        let ready = self.poll_until_ready(READ_POLL_ATTEMPTS, READY_POLL_INTERVAL).await;
         if let Err(error) = ready {
             return Err(error);
         }
@@ -394,6 +403,7 @@ impl<'peripherals, IM: MasterMode> Ft24c64<'peripherals, IM> {
             self.recover();
             return result;
         }
-        self.poll_until_ready(READY_POLL_ATTEMPTS).await
+        Timer::after(WRITE_CYCLE_WAIT).await;
+        self.poll_until_ready(READY_POLL_ATTEMPTS, WRITE_POLL_INTERVAL).await
     }
 }

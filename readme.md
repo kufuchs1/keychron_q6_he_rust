@@ -82,10 +82,19 @@ cargo make flash-jis    # JIS
 
 The keyboard reboots by itself once flashing is done.
 
+To measure the scan timing with a logic analyzer, add the `scan-timing` feature. PC4 (the unpopulated LKBT51 reset
+pad) then goes high around each column conversion; with the HC164 clock (PB5) on a second channel, the column settle
+time is the gap from a PB5 rising edge to the next PC4 rising edge.
+
+```sh
+cargo dfu --vid 0x483 --pid 0xdf11 --release --features ansi_layout,scan-timing
+```
+
 ## First start
 
 The very first time the firmware boots it needs to learn your keys, and the backlight walks you through it. The
-whole thing takes a couple of minutes and only ever happens again if the saved data is lost or damaged.
+whole thing takes a couple of minutes and only ever happens again if the saved data is lost or damaged, or once after
+updating from a firmware version that stored it in an older format.
 
 | Backlight               | What to do                                                                                                                               |
 | ----------------------- | ---------------------------------------------------------------------------------------------------------------------------------------- |

@@ -56,7 +56,6 @@ use crate::{
     usb::Usb,
 };
 use embassy_executor::{Spawner, main};
-use embassy_futures::join::{join, join5};
 use embassy_stm32::{
     adc::{self, Adc, SampleTime},
     crc::Crc,
@@ -70,7 +69,7 @@ use embassy_stm32::{
     usb::{self as stm32_usb, Driver},
 };
 use embassy_time::Duration;
-use static_cell::ConstStaticCell;
+use static_cell::{ConstStaticCell, StaticCell};
 
 /// Matrix position the knob push switch reports as (bound to Mute).
 const ENCODER_SWITCH_POS: (u8, u8) = (0, 13);
@@ -78,14 +77,11 @@ const ENCODER_SWITCH_POS: (u8, u8) = (0, 13);
 /// Entry point for the firmware.
 #[main(entry = "cortex_m_rt::entry", executor = "embassy_stm32::executor::Executor")]
 async fn main(spawner: Spawner) {
-    // Tasks run inline as one joined future; the executor's spawner is unused
-    // by our code but is part of the signature the `#[main]` macro requires.
-    _ = spawner;
     let peripheral = init(stm32_config());
     enable_flash_acceleration();
     enable_flash_power_down_in_stop();
     // Created first so STOP mode is blocked before USB enumeration starts.
-    let mut usb_state_task = usb_state::UsbStateTask::new();
+    let usb_state = usb_state::UsbStateTask::new();
     Q6UnusedPins {
         pa15: peripheral.PA15,
         pa2:  peripheral.PA2,
@@ -126,8 +122,7 @@ async fn main(spawner: Spawner) {
         &mut EP_OUT_BUFFER.take()[..],
         usb_config,
     );
-    usb_state::enable_otg_wakeup();
-    let mut usb = Usb::new(driver);
+    let usb = Usb::new(driver);
 
     // PC13 powers the hall-sensor rail; driven high here and handed to the
     // matrix scanner, which keeps it high during calibration and active
@@ -136,7 +131,7 @@ async fn main(spawner: Spawner) {
     // PC5: hardware wake line of the spacebar, pulled up so it idles high;
     // pressing the spacebar pulls it low, and the matrix parks on that falling
     // edge during USB suspend.
-    let wake = ExtiInput::new(peripheral.PC5, peripheral.EXTI5, Pull::Up, Irqs);
+    let wake = ExtiInput::new_async(peripheral.PC5, peripheral.EXTI5, Pull::Up, Irqs);
 
     // HC164 columns
     let ds = Flex::new(peripheral.PB3);
@@ -191,20 +186,20 @@ async fn main(spawner: Spawner) {
     let crc = Crc::new(peripheral.CRC);
 
     let adc_part = AdcPart::new(adc, row_pins, peripheral.DMA2_CH0, SampleTime::Cycles56);
-    let mut matrix = AnalogHallMatrix::new(adc_part, cols, HallCfg::default(), eeprom, crc, matrix_power, wake);
+    let matrix = AnalogHallMatrix::new(adc_part, cols, HallCfg::default(), eeprom, crc, matrix_power, wake);
     // Rotary encoder
-    let pin_a = ExtiInput::new(peripheral.PB14, peripheral.EXTI14, Pull::Up, Irqs);
-    let pin_b = ExtiInput::new(peripheral.PB15, peripheral.EXTI15, Pull::Up, Irqs);
-    let mut encoder = Encoder::new(pin_a, pin_b);
-    let enc_sw_pin = ExtiInput::new(peripheral.PA3, peripheral.EXTI3, Pull::Up, Irqs);
+    let pin_a = ExtiInput::new_async(peripheral.PB14, peripheral.EXTI14, Pull::Up, Irqs);
+    let pin_b = ExtiInput::new_async(peripheral.PB15, peripheral.EXTI15, Pull::Up, Irqs);
+    let encoder = Encoder::new(pin_a, pin_b);
+    let enc_sw_pin = ExtiInput::new_async(peripheral.PA3, peripheral.EXTI3, Pull::Up, Irqs);
     let (enc_sw_row, enc_sw_col) = ENCODER_SWITCH_POS;
-    let mut enc_switch = EncoderSwitch::new(enc_sw_pin, enc_sw_row, enc_sw_col);
+    let enc_switch = EncoderSwitch::new(enc_sw_pin, enc_sw_row, enc_sw_col);
 
     // Mac/Windows switch: high selects the Mac layer, low the Windows layer.
-    let layer_toggle_pin = ExtiInput::new(peripheral.PB12, peripheral.EXTI12, Pull::Up, Irqs);
-    let mut layer_toggle = LayerToggle::new(layer_toggle_pin, set_layer_toggle_pull);
+    let layer_toggle_pin = ExtiInput::new_async(peripheral.PB12, peripheral.EXTI12, Pull::Up, Irqs);
+    let layer_toggle = LayerToggle::new(layer_toggle_pin, set_layer_toggle_pull);
 
-    let mut keyboard = Keyboard::new();
+    let keyboard = Keyboard::new();
 
     // LED backlight. The bus is TX-only: read-back from the SNLED27351
     // chips does not work on this board (verified on hardware), so no MISO
@@ -228,17 +223,84 @@ async fn main(spawner: Spawner) {
     let cs0 = Output::new(peripheral.PB8, Level::High, Speed::VeryHigh);
     let cs1 = Output::new(peripheral.PB9, Level::High, Speed::VeryHigh);
     let sdb = Output::new(peripheral.PB7, Level::Low, Speed::VeryHigh);
-    let mut backlight = BacklightRunner::new(spi_backlight, cs0, cs1, sdb);
+    let backlight = BacklightRunner::new(spi_backlight, cs0, cs1, sdb);
 
     // Start.
     //
-    // All tasks share this single thread-mode executor as one joined future.
-    // Every channel between them uses `CriticalSectionRawMutex`, so moving a
-    // task (e.g. the matrix scanner) onto a higher-priority interrupt
-    // executor would remain sound.
-    join(
-        join5(matrix.run(), keyboard.run(), usb.run(), backlight.run(), usb_state_task.run()),
-        join(join(encoder.run(), enc_switch.run()), layer_toggle.run()),
-    )
-    .await;
+    // Every device runs as its own executor task, so a wake only polls the
+    // task that was woken. (Joined into one future, every wake of any part,
+    // e.g. each column of the matrix scan, re-polled all of them.) Every
+    // channel between the tasks uses `CriticalSectionRawMutex`, so moving a
+    // task (e.g. the matrix scanner) onto a higher-priority interrupt executor
+    // would remain sound. Each task is spawned exactly once into its own
+    // single-slot pool, so spawning cannot fail. Each device lives in a
+    // `StaticCell` and its task gets a `&'static mut`: an `async fn` keeps
+    // by-value arguments twice in its future, which for the matrix (its key
+    // state is several kilobytes) would cost about 6 KB of RAM.
+    static MATRIX: StaticCell<AnalogHallMatrix> = StaticCell::new();
+    if let Ok(token) = matrix_task(MATRIX.init(matrix)) {
+        spawner.spawn(token);
+    }
+    static KEYBOARD: StaticCell<Keyboard> = StaticCell::new();
+    if let Ok(token) = keyboard_task(KEYBOARD.init(keyboard)) {
+        spawner.spawn(token);
+    }
+    static USB: StaticCell<Usb> = StaticCell::new();
+    if let Ok(token) = usb_task(USB.init(usb)) {
+        spawner.spawn(token);
+    }
+    static BACKLIGHT: StaticCell<BacklightRunner> = StaticCell::new();
+    if let Ok(token) = backlight_task(BACKLIGHT.init(backlight)) {
+        spawner.spawn(token);
+    }
+    static USB_STATE: StaticCell<usb_state::UsbStateTask> = StaticCell::new();
+    if let Ok(token) = usb_state_task(USB_STATE.init(usb_state)) {
+        spawner.spawn(token);
+    }
+    static ENCODER: StaticCell<Encoder<'static>> = StaticCell::new();
+    if let Ok(token) = encoder_task(ENCODER.init(encoder)) {
+        spawner.spawn(token);
+    }
+    static ENC_SWITCH: StaticCell<EncoderSwitch<'static>> = StaticCell::new();
+    if let Ok(token) = encoder_switch_task(ENC_SWITCH.init(enc_switch)) {
+        spawner.spawn(token);
+    }
+    static LAYER_TOGGLE: StaticCell<LayerToggle<'static>> = StaticCell::new();
+    if let Ok(token) = layer_toggle_task(LAYER_TOGGLE.init(layer_toggle)) {
+        spawner.spawn(token);
+    }
 }
+
+/// Backlight task: LED driver init, then indicator, calibration and power
+/// commands.
+#[embassy_executor::task]
+async fn backlight_task(backlight: &'static mut BacklightRunner) -> ! { backlight.run().await }
+
+/// Knob push-switch task.
+#[embassy_executor::task]
+async fn encoder_switch_task(enc_switch: &'static mut EncoderSwitch<'static>) -> ! { enc_switch.run().await }
+
+/// Rotary encoder task.
+#[embassy_executor::task]
+async fn encoder_task(encoder: &'static mut Encoder<'static>) -> ! { encoder.run().await }
+
+/// Key event processing and report generation task.
+#[embassy_executor::task]
+async fn keyboard_task(keyboard: &'static mut Keyboard) -> ! { keyboard.run().await }
+
+/// Mac/Windows switch task.
+#[embassy_executor::task]
+async fn layer_toggle_task(layer_toggle: &'static mut LayerToggle<'static>) -> ! { layer_toggle.run().await }
+
+/// Hall matrix task: calibration, then the scan loop and the calibration
+/// store.
+#[embassy_executor::task]
+async fn matrix_task(matrix: &'static mut AnalogHallMatrix) -> ! { matrix.run().await }
+
+/// USB lifecycle task: suspend/resume state and the STOP-mode guard.
+#[embassy_executor::task]
+async fn usb_state_task(usb_state: &'static mut usb_state::UsbStateTask) -> ! { usb_state.run().await }
+
+/// USB device and HID endpoint task.
+#[embassy_executor::task]
+async fn usb_task(usb: &'static mut Usb) -> ! { usb.run().await }

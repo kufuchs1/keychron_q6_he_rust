@@ -558,6 +558,7 @@ impl Usb {
                 max_packet_size:   8,
                 hid_subclass:      HidSubclass::Boot,
                 hid_boot_protocol: HidBootProtocol::Keyboard,
+                interface_name:    None,
             },
         );
         // Must be the second interface: see COMPOSITE_INTERFACE.
@@ -568,6 +569,7 @@ impl Usb {
             max_packet_size:   32,
             hid_subclass:      HidSubclass::No,
             hid_boot_protocol: HidBootProtocol::None,
+            interface_name:    None,
         });
         let (keyboard_reader, keyboard_writer) = keyboard.split();
         Self { device: builder.build(), keyboard_reader, keyboard_writer, composite_writer }
@@ -696,7 +698,7 @@ async fn absorb<T, const CAP: usize>(
             _ = usb.changed().await;
             continue;
         }
-        let active_since = ACTIVE_SINCE.lock(Cell::get).saturating_add(RESUME_GRACE);
+        let active_since = ACTIVE_SINCE.lock(|since| since.get()).saturating_add(RESUME_GRACE);
         let fold_from = if stalled_from > active_since { stalled_from } else { active_since };
         if Instant::now() < fold_from {
             _ = select(Timer::at(fold_from), usb.changed()).await;

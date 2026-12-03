@@ -35,13 +35,13 @@ use embassy_stm32::{
     mode::Async,
     spi::{Spi, mode::Master},
 };
-use embassy_sync::{blocking_mutex::raw::ThreadModeRawMutex, mutex::Mutex};
+use embassy_sync::{blocking_mutex::raw::CriticalSectionRawMutex, mutex::Mutex};
 use embassy_time::Timer;
 use snled27351_driver::transport::spi::Controller;
 use static_cell::StaticCell;
 
 /// Shared SPI bus protected by an async-aware mutex.
-static SPI_BUS: StaticCell<Mutex<ThreadModeRawMutex, Spi<'static, Async, Master>>> = StaticCell::new();
+static SPI_BUS: StaticCell<Mutex<CriticalSectionRawMutex, Spi<'static, Async, Master>>> = StaticCell::new();
 
 /// Duration in milliseconds to hold the solid-green display after calibration
 /// is successfully stored, before returning to normal white backlight.

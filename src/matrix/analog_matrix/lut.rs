@@ -24,16 +24,20 @@
 //! polynomial; the table plus linear interpolation between samples is all
 //! the hot path sees.
 //!
-//! Once the firmware has cached `lut_zero` at calibration time (see
-//! `KeyEntry::apply_zero`), the hot scan path computes travel as a u16
-//! subtraction (`lookup(raw) - lut_zero`) followed by a u32
-//! multiply-shift. The LUT's additive bias cancels in the subtraction, so
-//! it never has to be undone at runtime.
+//! Like the stock firmware, the hot scan path first shifts each reading so
+//! the key's resting point lands on the reference resting point
+//! (`raw + REF_ZERO_TRAVEL - zero`, see `types::shift_to_reference`), then
+//! computes travel as a u16 subtraction (`lookup(shifted) -
+//! lookup(REF_ZERO_TRAVEL)`) followed by a u32 multiply-shift. The LUT's
+//! additive bias cancels in the subtraction, so it never has to be undone at
+//! runtime.
 //!
-//! Sizing: a 37-entry u16 table fits in 74 bytes of `.rodata`. The
+//! Sizing: a 73-entry u16 table fits in 146 bytes of `.rodata`. The
 //! worst-case reconstruction error against the underlying cubic polynomial
-//! is 27 LUT counts (~0.126 travel units, ~0.013 mm, ~8x below the most
-//! sensitive rapid-trigger setting). A flat 2301-entry LUT that skipped
+//! is 7.2 LUT counts (27 at the former 64-count spacing). Against the stock
+//! firmware's f32 evaluation, travel matches exactly in ~96 % of readings
+//! and is otherwise one 1/60 mm step off, only where the exact value sits
+//! within ~0.1 of a rounding boundary. A flat 2301-entry LUT that skipped
 //! the interpolation step was benchmarked on this MCU and showed no
 //! measurable speedup over the sparse layout, so the sparse table is the
 //! only implementation in tree.
@@ -60,7 +64,7 @@ pub const VALID_RAW_MIN: u16 = 1200;
 /// path collapse to a single-cycle shift and AND-mask under LLVM's
 /// strength reduction; the matching [`SPARSE_N_LOG2`] used as the shift
 /// amount is derived once at compile time.
-const SPARSE_N: usize = 64;
+const SPARSE_N: usize = 32;
 
 /// `log2(SPARSE_N)`; used as the shift amount that divides a raw offset by
 /// the sample spacing in [`lookup`].
@@ -152,10 +156,13 @@ const TRAVEL_LUT: [u16; TRAVEL_LUT_LEN] = build_travel_lut();
 /// [`SPARSE_N`] are ever retuned - the expected values below describe only
 /// the current sampling parameters.
 const _: () = {
-    const EXPECTED: [u16; 37] = [
-        0x848A, 0x7D23, 0x767A, 0x7085, 0x6B36, 0x6682, 0x625E, 0x5EBC, 0x5B90, 0x58D0, 0x566E, 0x545F, 0x5296, 0x5108,
-        0x4FA8, 0x4E6B, 0x4D44, 0x4C27, 0x4B08, 0x49DC, 0x4896, 0x4729, 0x458B, 0x43AF, 0x4189, 0x3F0C, 0x3C2D, 0x38E0,
-        0x3519, 0x30CB, 0x2BEB, 0x266C, 0x2043, 0x1963, 0x11C1, 0x0950, 0x000B,
+    const EXPECTED: [u16; 73] = [
+        0x848A, 0x80BE, 0x7D23, 0x79B7, 0x767A, 0x736A, 0x7085, 0x6DC9, 0x6B36, 0x68CA, 0x6682, 0x645F, 0x625E, 0x607D,
+        0x5EBC, 0x5D18, 0x5B90, 0x5A24, 0x58D0, 0x5794, 0x566E, 0x555D, 0x545F, 0x5372, 0x5296, 0x51C9, 0x5108, 0x5053,
+        0x4FA8, 0x4F06, 0x4E6B, 0x4DD5, 0x4D44, 0x4CB5, 0x4C27, 0x4B99, 0x4B08, 0x4A75, 0x49DC, 0x493D, 0x4896, 0x47E5,
+        0x4729, 0x4661, 0x458B, 0x44A6, 0x43AF, 0x42A6, 0x4189, 0x4056, 0x3F0C, 0x3DAA, 0x3C2D, 0x3A95, 0x38E0, 0x370D,
+        0x3519, 0x3304, 0x30CB, 0x2E6E, 0x2BEB, 0x2940, 0x266C, 0x236E, 0x2043, 0x1CEB, 0x1963, 0x15AB, 0x11C1, 0x0DA3,
+        0x0950, 0x04C6, 0x0007,
     ];
     assert!(TRAVEL_LUT_LEN == EXPECTED.len(), "sampling parameters changed; delete or regenerate this pin");
     let mut i = 0_usize;

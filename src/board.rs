@@ -6,7 +6,7 @@
 //! boot, and the interrupt bindings. `main` does the task wiring; this
 //! module describes the board.
 
-use crate::{layout::ROW, usb_state};
+use crate::layout::ROW;
 use core::mem::ManuallyDrop;
 use cortex_m::interrupt::free;
 use embassy_stm32::{
@@ -18,7 +18,6 @@ use embassy_stm32::{
     exti,
     gpio::{Flex, Pin, Pull, Speed},
     i2c,
-    interrupt::typelevel,
     pac,
     peripherals::{self, ADC1},
     rcc::{
@@ -48,13 +47,14 @@ bind_interrupts!(
         DMA1_STREAM4 => dma::InterruptHandler<peripherals::DMA1_CH4>;
         DMA1_STREAM2 => dma::InterruptHandler<peripherals::DMA1_CH2>;
         ADC => adc::InterruptHandler<peripherals::ADC1>;
-        EXTI3 => exti::InterruptHandler<typelevel::EXTI3>;
-        EXTI9_5 => exti::InterruptHandler<typelevel::EXTI9_5>;
-        EXTI15_10 => exti::InterruptHandler<typelevel::EXTI15_10>;
+        EXTI3 => exti::InterruptHandler<peripherals::EXTI3>;
+        EXTI9_5 => exti::InterruptHandler<peripherals::EXTI5>;
+        EXTI15_10 => exti::InterruptHandler<peripherals::EXTI12>,
+            exti::InterruptHandler<peripherals::EXTI14>,
+            exti::InterruptHandler<peripherals::EXTI15>;
         OTG_FS => usb::InterruptHandler<peripherals::USB_OTG_FS>;
         I2C3_EV => i2c::EventInterruptHandler<peripherals::I2C3>;
         I2C3_ER => i2c::ErrorInterruptHandler<peripherals::I2C3>;
-        OTG_FS_WKUP => usb_state::OtgWakeupHandler;
     }
 );
 
@@ -169,7 +169,8 @@ pub struct Q6UnusedPins<'peripherals> {
     pub pc14: Peri<'peripherals, peripherals::PC14>,
     /// `OSC32_OUT`, no LSE fitted; pull-up.
     pub pc15: Peri<'peripherals, peripherals::PC15>,
-    /// LKBT51 reset pad; pull-up.
+    /// LKBT51 reset pad; pull-up, or the [`scan_timing`] output with the
+    /// `scan-timing` feature.
     pub pc4:  Peri<'peripherals, peripherals::PC4>,
     /// Unconnected; pull-down.
     pub pc6:  Peri<'peripherals, peripherals::PC6>,
@@ -202,7 +203,10 @@ impl Q6UnusedPins<'_> {
         hold_input(self.pc12, Pull::Up);
         hold_input(self.pc14, Pull::Up);
         hold_input(self.pc15, Pull::Up);
+        #[cfg(not(feature = "scan-timing"))]
         hold_input(self.pc4, Pull::Up);
+        #[cfg(feature = "scan-timing")]
+        hold_low(self.pc4);
         hold_input(self.pc6, Pull::Down);
         hold_input(self.pc7, Pull::Up);
         hold_input(self.pc8, Pull::Up);
@@ -210,6 +214,31 @@ impl Q6UnusedPins<'_> {
         hold_input(self.ph1, Pull::Down);
     }
 }
+
+/// With the `scan-timing` feature, drive PC4 (the unpopulated LKBT51 reset
+/// pad) `high` or low; without it, do nothing.
+///
+/// The scan loop drives it high just before a column's conversion starts and
+/// low once the conversion (and the previous column's processing) is done.
+/// With the HC164 clock (PB5) on a second channel, the column settle is the
+/// time from a PB5 rising edge to the next PC4 rising edge, and a pass spans
+/// 21 PC4 pulses (the HC164 reset, PD2, marks its start).
+#[cfg(feature = "scan-timing")]
+#[inline]
+pub fn scan_timing(high: bool) {
+    pac::GPIOC.bsrr().write(|w| {
+        if high {
+            w.set_bs(4, true);
+        } else {
+            w.set_br(4, true);
+        }
+    });
+}
+
+/// Without the `scan-timing` feature the timing output does nothing.
+#[cfg(not(feature = "scan-timing"))]
+#[inline]
+pub const fn scan_timing(_high: bool) {}
 
 /// Configure `pin` as an input with `pull` and keep that configuration after
 /// the driver handle is gone.
