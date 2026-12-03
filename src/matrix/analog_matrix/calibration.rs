@@ -58,6 +58,25 @@ pub(super) struct Storage<'borrow, 'peripherals> {
     pub slots:  &'borrow mut Slots,
 }
 
+/// What the calibration store keeps for the whole session. Lives in a static
+/// so the boot code and then the store task can borrow it for `'static`
+/// without a copy in either future.
+pub(super) struct StoreState {
+    /// The stored calibration of this session, patched and rewritten by
+    /// [`run_calib_store`] whenever the auto-calibrator updates a key.
+    pub block:  [u8; CALIB_BUF_LEN],
+    /// What each slot is known to hold, read at boot and kept up to date by
+    /// every verified write, so rewrites only send the changed pages.
+    pub images: SlotImages,
+    /// Which slot holds the current calibration.
+    pub slots:  Slots,
+}
+
+impl StoreState {
+    /// Nothing loaded or known yet.
+    pub const EMPTY: Self = Self { block: [0; CALIB_BUF_LEN], images: SlotImages::UNKNOWN, slots: Slots::NONE };
+}
+
 /// An auto-calibration result that became the stored calibration of one key
 /// and has to be written to the EEPROM.
 pub(super) struct CalibUpdate {
@@ -144,8 +163,8 @@ pub(super) async fn measure_zero_raw(
 }
 
 /// Write auto-calibration results to the EEPROM as they arrive, like the stock
-/// firmware does, concurrently with the scan loop so the I2C transfers never
-/// stall scanning.
+/// firmware does. Runs as its own executor task, so the I2C transfers never
+/// stall scanning and the scan's wakes never poll it.
 ///
 /// `block` must hold the serialized calibration of the current session. Every
 /// queued update patches its key's entry (updates that arrive during a write
@@ -154,7 +173,7 @@ pub(super) async fn measure_zero_raw(
 /// (see [`Slots`] and [`write_slot`]), so a power loss mid-write leaves the
 /// previous block intact. A failed write is retried with the next update.
 /// Nothing is written while no valid calibration is stored.
-pub(super) async fn run_calib_store(storage: &mut Storage<'_, '_>, block: &mut [u8; CALIB_BUF_LEN]) -> ! {
+pub(super) async fn run_calib_store(storage: Storage<'_, '_>, block: &mut [u8; CALIB_BUF_LEN]) -> ! {
     loop {
         let first = CALIB_UPDATES.receive().await;
         let mut patched = calib_store::set_entry(block, first.index, first.zero, first.full);
